@@ -14,7 +14,8 @@
  *       G,<n>,<x>,<y>,<name>                   a quest giver; x and y in 1/10000 of the map
  *       Q,<n>,<quest>,<level>,<flags>,<title>  one of giver n's quests (QuestFlags)
  *
- * <map area> is a WorldMapArea.dbc id: GetCurrentMapAreaID() - 1 on the client. The answers use
+ * <map area> is a WorldMapArea.dbc id: GetCurrentMapAreaID() - 1 on the client. Dalaran has a
+ * map for each floor, asked for as id * 1000 + GetCurrentMapDungeonLevel(). The answers use
  * other words than the requests because without this module the server hands the addon its own
  * whisper back, and that must never read as an answer.
  *
@@ -46,6 +47,7 @@
 #include <array>
 #include <charconv>
 #include <cmath>
+#include <limits>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -75,10 +77,26 @@ namespace QuestMap
         {
             QUEST_REPEATABLE = 0x1, // a daily or repeatable quest: a blue "!"
             QUEST_TRIVIAL    = 0x2, // far below the player's level: the core greys its "!"
+            // The kind of quest, for addons with an icon for each. They don't change the above.
+            QUEST_DAILY      = 0x4,
+            QUEST_WEEKLY     = 0x8,
+            QUEST_MONTHLY    = 0x10,
+            QUEST_EVENT      = 0x20, // holiday or other game event quest
+            QUEST_PVP        = 0x40,
+            QUEST_OBJECT     = 0x80, // offered by an object, not a creature
         };
 
         // More givers than this on one map are left out (a capital city has about sixty).
         constexpr std::size_t MAX_GIVERS = 200;
+
+        // Dalaran's row in WorldMapArea.dbc has no corners: DungeonMap.dbc has those of its
+        // floors, the only ones on Northrend's own map. Floor 1 is the city, 2 the Underbelly
+        // below it, told apart by height.
+        constexpr uint32 DALARAN_AREA = 504;
+        constexpr uint32 DALARAN_ZONE = 4395;
+        constexpr uint32 MAP_NORTHREND = 571;
+        constexpr float DALARAN_STREETS = 628.0f;
+        constexpr uint32 FLOOR_AREA_FACTOR = 1000;
 
         // Two spawns of one giver closer than this share of the map are one pin.
         constexpr float SAME_PLACE = 0.01f;
@@ -188,6 +206,9 @@ namespace QuestMap
             float right = 0.0f;
             float top = 0.0f;    // world x at the map's top edge
             float bottom = 0.0f;
+            // The heights a floor takes its spawns from; a zone map takes every height.
+            float minHeight = std::numeric_limits<float>::lowest();
+            float maxHeight = std::numeric_limits<float>::max();
             std::vector<Giver> givers;
         };
 
@@ -198,7 +219,8 @@ namespace QuestMap
         };
 
         Config sConfig;
-        std::unordered_map<uint32, MapArea> sAreas; // WorldMapArea id -> map
+        std::unordered_map<uint32, MapArea> sAreas; // WorldMapArea id (or floor of one) -> map
+        std::unordered_set<uint32> sEventQuests;
         std::unordered_map<ObjectGuid::LowType, SessionState> sSessions;
 
         // ---- transport -------------------------------------------------------------------------
@@ -301,6 +323,19 @@ namespace QuestMap
                 } while (result->NextRow());
         }
 
+        // The quests that belong to a game event, whoever gives them.
+        void LoadEventQuests()
+        {
+            sEventQuests.clear();
+            if (QueryResult result = WorldDatabase.Query("SELECT CAST(quest AS UNSIGNED) FROM game_event_creature_quest "
+                "UNION SELECT CAST(quest AS UNSIGNED) FROM game_event_gameobject_quest "
+                "UNION SELECT CAST(questId AS UNSIGNED) FROM game_event_seasonal_questrelation"))
+                do
+                {
+                    sEventQuests.insert(uint32(result->Fetch()[0].Get<uint64>()));
+                } while (result->NextRow());
+        }
+
         void LoadEvents(std::unordered_map<uint32, std::vector<int16>>& events, char const* table)
         {
             if (QueryResult result = WorldDatabase.Query("SELECT CAST(guid AS UNSIGNED), CAST(eventEntry AS SIGNED) FROM {}", table))
@@ -380,12 +415,52 @@ namespace QuestMap
             return true;
         }
 
+        // Adds Dalaran's floors to the maps, as areas of their own.
+        void LoadDalaranFloors(std::unordered_map<uint32, std::vector<uint32>>& byZone)
+        {
+            std::string path = sWorld->GetDataPath() + "dbc/DungeonMap.dbc";
+            DBCFileLoader dbc;
+            // ID, MapID, FloorIndex, MinY, MaxY, MinX, MaxX, ParentWorldMapID
+            if (!dbc.Load(path.c_str(), "niiffffi") || dbc.GetCols() < 8)
+            {
+                LOG_ERROR("server.loading", "mod-quest-map: can't read {}; Dalaran shows no quest givers", path);
+                return;
+            }
+
+            for (uint32 i = 0; i < dbc.GetNumRows(); ++i)
+            {
+                DBCFileLoader::Record row = dbc.getRecord(i);
+                uint32 floor = row.getUInt(2);
+                if (row.getUInt(1) != MAP_NORTHREND || floor < 1 || floor > 2)
+                    continue;
+
+                MapArea area;
+                area.map = MAP_NORTHREND;
+                area.zone = DALARAN_ZONE;
+                // World y runs right to left across a map, world x top to bottom.
+                area.left = row.getFloat(4);
+                area.right = row.getFloat(3);
+                area.top = row.getFloat(6);
+                area.bottom = row.getFloat(5);
+                if (area.left == area.right || area.top == area.bottom)
+                    continue;
+                if (floor == 1)
+                    area.minHeight = DALARAN_STREETS;
+                else
+                    area.maxHeight = DALARAN_STREETS;
+                uint32 id = DALARAN_AREA * FLOOR_AREA_FACTOR + floor;
+                sAreas[id] = std::move(area);
+                byZone[DALARAN_ZONE].push_back(id);
+            }
+        }
+
         void Build()
         {
             sAreas.clear();
             std::unordered_map<uint32, std::vector<uint32>> byZone;
             if (!LoadMapAreas(byZone))
                 return;
+            LoadDalaranFloors(byZone);
 
             std::unordered_set<uint32> creatures;
             for (auto const& relation : *sObjectMgr->GetCreatureQuestRelationMap())
@@ -395,6 +470,7 @@ namespace QuestMap
                 objects.insert(relation.first);
             LoadEventGivers(creatures, "game_event_creature_quest");
             LoadEventGivers(objects, "game_event_gameobject_quest");
+            LoadEventQuests();
 
             std::unordered_map<uint32, uint32> savedCreatures;
             std::unordered_map<uint32, uint32> savedObjects;
@@ -444,7 +520,7 @@ namespace QuestMap
                     for (auto const& [entry, scriptId] : entries)
                     {
                         MapArea& area = sAreas[id];
-                        if (area.map != data.mapid)
+                        if (area.map != data.mapid || data.posZ < area.minHeight || data.posZ >= area.maxHeight)
                             continue;
 
                         // World y runs right to left across a map, world x top to bottom.
@@ -454,7 +530,7 @@ namespace QuestMap
                             continue;
 
                         uint32 same = 0;
-                        bool near = false;
+                        bool duplicate = false;
                         for (Giver const& other : area.givers)
                         {
                             if (other.entry != entry || other.object != object)
@@ -463,9 +539,9 @@ namespace QuestMap
                             if (std::fabs(other.x / 10000.0f - x) < SAME_PLACE && std::fabs(other.y / 10000.0f - y) < SAME_PLACE
                                 && other.phaseMask == data.phaseMask
                                 && other.events == (event != events.end() ? event->second : std::vector<int16>()))
-                                near = true;
+                                duplicate = true;
                         }
-                        if (near || same >= sConfig.maxPinsPerGiver)
+                        if (duplicate || same >= sConfig.maxPinsPerGiver)
                             continue;
 
                         Giver giver;
@@ -624,7 +700,7 @@ namespace QuestMap
             return player->CanSeeStartQuest(quest) && player->SatisfyQuestLevel(quest, false);
         }
 
-        uint32 QuestFlagsFor(Player* player, Quest const* quest)
+        uint32 QuestFlagsFor(Player* player, Quest const* quest, bool object)
         {
             uint32 flags = 0;
             // Weekly and monthly quests get the yellow "!" in the core.
@@ -632,6 +708,18 @@ namespace QuestMap
                 flags |= QUEST_REPEATABLE;
             if (player->GetLevel() > uint32(player->GetQuestLevel(quest)) + sWorld->getIntConfig(CONFIG_QUEST_LOW_LEVEL_HIDE_DIFF))
                 flags |= QUEST_TRIVIAL;
+            if (quest->IsDaily())
+                flags |= QUEST_DAILY;
+            if (quest->IsWeekly())
+                flags |= QUEST_WEEKLY;
+            if (quest->IsMonthly())
+                flags |= QUEST_MONTHLY;
+            if (quest->IsSeasonal() || sEventQuests.count(quest->GetQuestId()))
+                flags |= QUEST_EVENT;
+            if (quest->IsPVPQuest())
+                flags |= QUEST_PVP;
+            if (object)
+                flags |= QUEST_OBJECT;
             return flags;
         }
 
@@ -710,7 +798,7 @@ namespace QuestMap
                     if (QuestLocale const* titles = sObjectMgr->GetQuestLocale(info->GetQuestId()))
                         ObjectMgr::GetLocaleString(titles->Title, locale, title);
                     offered.push_back(Fit(Acore::StringFormat("Q,{},{},{},{},", count, info->GetQuestId(),
-                        player->GetQuestLevel(info), QuestFlagsFor(player, info)), title, budget));
+                        player->GetQuestLevel(info), QuestFlagsFor(player, info, giver.object)), title, budget));
                 }
                 if (offered.empty())
                     continue;

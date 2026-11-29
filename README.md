@@ -22,7 +22,11 @@ shows, and the server answers with the ones whose quests you can take right now.
 - **Repeatable and trivial quests** are flagged, so the addon can draw a blue "!" or hide the grey
   low-level ones (`Quests.LowLevelHideDiff`).
 
-The map addon is [our DragonUI fork](https://github.com/buildthehomelab/wow-addon-DragonUI): its
+> This is a fork of [buildthehomelab/wow-mod-quest-map](https://github.com/buildthehomelab/wow-mod-quest-map).
+> It adds a Windows build fix, quest kind flags, Dalaran quest givers and the
+> [QuestMap addon](#questmap-addon). See [Changes in this fork](#changes-in-this-fork).
+
+The original author's map addon is [their DragonUI fork](https://github.com/buildthehomelab/wow-addon-DragonUI): its
 world map draws the pins, lists the quests in the pin's tooltip and has "Show Quest Givers" and
 "Show Trivial Quests" in its filter menu. Without this module DragonUI simply shows no quest givers.
 
@@ -30,7 +34,7 @@ world map draws the pins, lists the quests in the pin's tooltip and has "Show Qu
 
 ```bash
 cd azerothcore/modules
-git clone https://github.com/buildthehomelab/wow-mod-quest-map.git mod-quest-map
+git clone https://github.com/NethanosGit/wow-mod-quest-map.git mod-quest-map
 ```
 
 Clone it into `mod-quest-map` exactly: AzerothCore derives the loader symbol
@@ -40,6 +44,71 @@ Clone it into `mod-quest-map` exactly: AzerothCore derives the loader symbol
 There is no SQL to apply. On the first start the module works out the zone of every quest giver
 spawn without one from the map files and, with `QuestMap.SaveZoneData = 1`, saves it in
 `creature.zoneId` / `gameobject.zoneId`, so that start takes a little longer.
+
+## QuestMap addon
+
+`Addons/QuestMap` is a **client addon**, not part of the server module. It goes in your game
+client:
+
+1. Download or clone this repository.
+2. Copy the `Addons/QuestMap` folder into `WoW\Interface\AddOns`, so that you end up with
+   `WoW\Interface\AddOns\QuestMap\QuestMap.toc`.
+3. Restart the game and enable **QuestMap** in the AddOns list on the character screen.
+
+The server needs this module for the addon to know which quest givers have a quest for you.
+
+What it does:
+
+- Quest giver icons on the minimap, with an icon for each kind of quest.
+- The paths of moving quest givers on the world map and the minimap.
+- With DragonUI (optional dependency): restyles the world map's quest giver and turn-in pins, draws
+  Dalaran's quest givers, and adds service icons (trainers, vendors, mailboxes and more) with
+  toggles in the map filter menu. The quest giver pins need a DragonUI version that shows this
+  module's quest givers.
+- Settings: `/qm` or Interface > AddOns > QuestMap.
+
+### Rebuilding the addon's data
+
+`Data.lua`, `Quests.lua` and `Places.lua` were generated from one server's world database. If yours
+differs, rebuild them with Python 3 from `Addons/QuestMap/tools`, then copy the addon to the client
+again:
+
+```bash
+python generate_data.py      # paths of moving quest givers
+python generate_quests.py    # quest kinds
+python generate_places.py    # trainers, vendors and other services
+```
+
+The scripts only read the database. Their defaults are a local Windows install: use `--help` to see
+the options for the `mysql` client path, the database login and the DBC folder.
+
+`make_class_icons.py` (needs Pillow) cuts the class icons from a JiberishIcons class sheet.
+
+### Credits
+
+The addon includes work from other projects, which belongs to its authors under their own terms
+and is not covered by this repository's MIT license:
+
+- Path geometry and drawing (`Draw.lua`) adapted from Questie-335, after Questie PR #8026 by
+  Logonz. Questie is licensed under the GPL.
+- Quest icons from DialogueUI and Questie (the monthly icon is a recoloured one).
+- Class icons cut from JiberishIcons.
+- Vendor item lists from Questie.
+- Service icons based on World of Warcraft artwork, (c) Blizzard Entertainment.
+
+## Changes in this fork
+
+Based on upstream commit `3e37483`.
+
+| Change | Where |
+|---|---|
+| Windows build fix: a variable named `near` clashed with a macro in the Windows headers, so it is now `duplicate`. | `src/QuestMap.cpp` |
+| Quest kind flags added to the `Q` row: 4 daily, 8 weekly, 16 monthly, 32 event, 64 PvP, 128 object. | `src/QuestMap.cpp` |
+| Quest givers in Dalaran, which showed on no map before: each floor is its own area, `504001` (city) and `504002` (Underbelly). | `src/QuestMap.cpp` |
+| The QuestMap client addon. | `Addons/QuestMap` |
+
+Flags 1 and 2 and the protocol version (1) are unchanged, so clients made for the original module
+keep working.
 
 ## Config
 
@@ -60,7 +129,11 @@ HELLO:<req>:<protocol>   -> HI:<req>:<version>:<flags>
 A:<req>:<map area>       -> AR:<req>:<map area>:<givers>, AD:<req>:<rows>..., AE:<req>
     G,<n>,<x>,<y>,<name>                    a quest giver; x, y in 1/10000 of the map
     Q,<n>,<quest>,<level>,<flags>,<title>   one of giver n's quests; flags 1 repeatable, 2 trivial
+                                            4 daily, 8 weekly, 16 monthly, 32 event, 64 PvP, 128 object
 ```
+
+Dalaran has a map for each floor: ask for `504001` (the city) or `504002` (the Underbelly), the
+area id * 1000 + `GetCurrentMapDungeonLevel()`. DragonUI doesn't ask for these.
 
 `<map area>` is the WorldMapArea.dbc id, `GetCurrentMapAreaID() - 1` on the client. Continent
 and world maps answer with no givers. Each character may ask about 1 map a second (bursts of 8);
@@ -68,4 +141,4 @@ past that the answer is `ERR:<req>:busy`.
 
 ## License
 
-MIT
+MIT, except for the third-party work listed under [Credits](#credits).

@@ -1,0 +1,16 @@
+## Interface: 30300
+## Title: QuestMap
+## Notes: Quest giver icons on the world map and minimap, and the paths of moving givers. Needs mod-quest-map on the server.
+## Version: 2.0
+## OptionalDeps: DragonUI
+## SavedVariables: QuestMapDB
+## SavedVariablesPerCharacter: QuestMapCharDB
+
+Data.lua
+Quests.lua
+Places.lua
+Draw.lua
+Icons.lua
+Services.lua
+QuestMap.lua
+Options.lua
