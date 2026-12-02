@@ -1,8 +1,6 @@
--- Rare creatures on the world map: a skull at each place one can spawn (Rares.lua), with its
--- patrol path in red while the skull is hovered. Only the rares the server says are alive get a
--- skull; a killed one has none until it respawns. The server tells which rares are alive, not
--- where they are, so the skull stays on its spawn points. QuestMap.lua puts the same skulls on
--- the minimap.
+-- Rare creatures on the world map: a skull at the spawn point each rare that is alive is up at,
+-- as the server says, with its patrol path (Rares.lua) in red while the skull is hovered. A killed
+-- one has none until it respawns. QuestMap.lua puts the same skulls on the minimap.
 
 local _, ns = ...
 
@@ -24,6 +22,9 @@ local RETRY = 1.5                    -- after "busy"
 local MAP_AGE = 30                   -- seconds an answer serves the world map
 local OPEN_AGE = 5                   -- ... and on opening the map
 local MINIMAP_AGE = 60               -- ... and the minimap, before asking again
+local STEP = 0.05                    -- seconds between checks of what the map shows
+local MATCH = 25                     -- a spawn point of Rares.lua this close, in 1/10000 of the map,
+                                     -- is the one the server names
 
 local floor, band = math.floor, bit.band
 
@@ -33,11 +34,12 @@ local drawn = {}                     -- what the pins were last drawn for
 local shapes = {}                    -- path string -> prepared polylines
 local dirty = true
 local hovered                        -- the pin under the cursor
-local answers = {}                   -- area -> { time, alive = { [entry] = true } }
+local answers = {}                   -- area -> { time, spawns, signature }
 local incoming = {}                  -- request id -> the answer being received
 local asked = {}                     -- area -> when a request for it counts as lost
 local holdUntil, requests = 0, 0
 local shownArea, shownAt
+local elapsedSince = 0
 local spots = {}                     -- area -> its skulls on the minimap
 local SAME_SPOT = 20                 -- spawns this close, in 1/10000 of the map, share one there
 
@@ -55,7 +57,7 @@ end
 
 function ns.RaresMenuEntry()
     return {
-        text = "Show Rares/Elites",
+        text = "Show Rares",
         checked = function() return ns.char.rares end,
         keepShown = true,
         func = function() ns.SetRaresShown(not ns.char.rares) end,
@@ -64,23 +66,39 @@ end
 
 -- Server -------------------------------------------------------------------------------------
 
--- Whether the server last said this rare is alive on the area.
-local function alive(area, entry)
-    local answer = answers[area]
-    return answer ~= nil and answer.alive[entry] == true
-end
-
 local version = 0
 function ns.RareVersion() return version end
 
-function ns.RareAlive(area, entry)
-    return alive(area, entry)
+-- The spawn points rares are up at on the area, as { entry, x, y, path, ... } rows, or nil.
+function ns.RareSpawns(area)
+    local answer = answers[area]
+    return answer and answer.spawns
+end
+
+-- The row of Rares.lua for a spawn point the server named, for its paths; one of its own when
+-- Rares.lua doesn't have it.
+local function spawnRow(area, entry, x, y)
+    local best, bestSq
+    for _, spawn in ipairs(DATA[area] or {}) do
+        if spawn[1] == entry then
+            local dx, dy = spawn[2] - x, spawn[3] - y
+            local distanceSq = dx * dx + dy * dy
+            if distanceSq <= MATCH * MATCH and (not bestSq or distanceSq < bestSq) then
+                best, bestSq = spawn, distanceSq
+            end
+        end
+    end
+    return best or { entry, x, y }
 end
 
 local function ensure(area, maxAge)
     local now, answer = GetTime(), answers[area]
     if now < holdUntil or (answer and now - answer.time < maxAge) or (asked[area] and now < asked[area]) then
         return
+    end
+    -- An answer that never came in is given up.
+    for id, waiting in pairs(incoming) do
+        if waiting.area == area then incoming[id] = nil end
     end
     asked[area] = now + TIMEOUT
     requests = requests + 1
@@ -99,13 +117,16 @@ local function receive(message)
     local command, id, rest = message:match("^(%u+):([^:]*):?(.*)$")
     if command == "RR" then
         local area = tonumber(rest:match("^(%d+)"))
-        if area then incoming[id] = { area = area, alive = {}, list = {} } end
+        if area then incoming[id] = { area = area, list = {}, rows = {} } end
     elseif command == "RD" then
         local answer = incoming[id]
         if not answer then return end
-        for entry in rest:gmatch("%d+") do
-            answer.alive[tonumber(entry)] = true
-            answer.list[#answer.list + 1] = tonumber(entry)
+        for row in rest:gmatch("[^;]+") do
+            local entry, x, y = row:match("^(%d+),(%d+),(%d+)$")
+            if entry then
+                answer.list[#answer.list + 1] = row
+                answer.rows[#answer.rows + 1] = { tonumber(entry), tonumber(x), tonumber(y) }
+            end
         end
     elseif command == "RE" then
         local answer = incoming[id]
@@ -119,7 +140,9 @@ local function receive(message)
             old.time = GetTime()
             return
         end
-        answers[answer.area] = { time = GetTime(), alive = answer.alive, signature = signature }
+        local spawns = {}
+        for i, row in ipairs(answer.rows) do spawns[i] = spawnRow(answer.area, row[1], row[2], row[3]) end
+        answers[answer.area] = { time = GetTime(), spawns = spawns, signature = signature }
         version = version + 1
         ns.RefreshRares()
     elseif command == "ERR" and rest == "busy" and id:match("^rare") then
@@ -188,21 +211,21 @@ local function mapTooltip()
     return UIParent:IsVisible() and GameTooltip or WorldMapTooltip
 end
 
--- Lists the rares of these spawn points in a tooltip.
-local function describe(tip, spawns)
+-- Lists the rares of these spawn points of the area in a tooltip.
+local function describe(tip, spawns, area)
     tip:ClearLines()
     local listed = {}
     for _, spawn in ipairs(spawns) do
         local entry = spawn[1]
         if not listed[entry] then
             listed[entry] = true
-            local name, low, high, elite, kind = unpack(INFO[entry])
+            local name, low, high, elite, kind = unpack(INFO[entry] or { "Rare", "?", "?", false })
             local level = low == high and low or (low .. "-" .. high)
             tip:AddLine(name, 0, 0.44, 0.87)
             tip:AddLine(TYPES[kind] and ("Level %s %s"):format(level, TYPES[kind])
                 or ("Level %s"):format(level), 1, 1, 1)
             tip:AddLine(elite and "Rare Elite" or "Rare", 0.8, 0.8, 0.8)
-            ns.AddRareQuestLines(tip, entry)
+            ns.AddRareQuestLines(tip, entry, area)
         end
     end
     tip:Show()
@@ -213,7 +236,7 @@ local function pinEnter(self)
     drawPaths()
     local tip = mapTooltip()
     tip:SetOwner(self, "ANCHOR_RIGHT")
-    describe(tip, self.spawns)
+    describe(tip, self.spawns, drawn.area)
 end
 
 local function pinLeave(self)
@@ -243,23 +266,22 @@ local function draw(area, scale)
     local width, height = WorldMapButton:GetWidth() * scale, WorldMapButton:GetHeight() * scale
     local size = ns.db.mapSize * SCALE
     local reach = size * MERGE
-    if ns.char.rares and GetCurrentMapDungeonLevel() == 0 then
-        for _, spawn in ipairs(DATA[area] or {}) do
-            if alive(area, spawn[1]) then
-                local px, py = spawn[2] / 10000 * width, spawn[3] / 10000 * height
-                local home
-                for _, item in ipairs(items) do
-                    local dx, dy = item.px - px, item.py - py
-                    if dx * dx + dy * dy < reach * reach then
-                        home = item
-                        break
-                    end
+    local answer = answers[area]
+    if ns.char.rares and GetCurrentMapDungeonLevel() == 0 and answer then
+        for _, spawn in ipairs(answer.spawns) do
+            local px, py = spawn[2] / 10000 * width, spawn[3] / 10000 * height
+            local home
+            for _, item in ipairs(items) do
+                local dx, dy = item.px - px, item.py - py
+                if dx * dx + dy * dy < reach * reach then
+                    home = item
+                    break
                 end
-                if home then
-                    home.spawns[#home.spawns + 1] = spawn
-                else
-                    items[#items + 1] = { px = px, py = py, spawns = { spawn } }
-                end
+            end
+            if home then
+                home.spawns[#home.spawns + 1] = spawn
+            else
+                items[#items + 1] = { px = px, py = py, spawns = { spawn } }
             end
         end
     end
@@ -290,11 +312,15 @@ local function draw(area, scale)
     drawPaths()
 end
 
-local function update()
+local function update(_, elapsed)
+    -- A new map is drawn at once; the rest is checked every STEP.
+    local area, level = (GetCurrentMapAreaID() or 0) - 1, GetCurrentMapDungeonLevel()
+    elapsedSince = elapsedSince + elapsed
+    if elapsedSince < STEP and not dirty and area == drawn.area and level == drawn.level then return end
+    elapsedSince = 0
     local map = DragonUI and DragonUI.WorldMap
     local scale = map and map.canvasScale or 1
-    local area = (GetCurrentMapAreaID() or 0) - 1
-    local level, size = GetCurrentMapDungeonLevel(), ns.db.mapSize
+    local size = ns.db.mapSize
     if ns.char.rares and level == 0 and DATA[area] then
         if area ~= shownArea then shownArea, shownAt = area, GetTime() end
         if GetTime() - shownAt >= DELAY then ensure(area, MAP_AGE) end
@@ -315,7 +341,7 @@ end
 
 local function spotEnter(pin)
     GameTooltip:SetOwner(pin, "ANCHOR_LEFT")
-    describe(GameTooltip, pin.spot.spawns)
+    describe(GameTooltip, pin.spot.spawns, pin.spot.area)
 end
 
 -- The skulls the minimap shows on an area, or nil. The same table until they change. Asks the
@@ -327,22 +353,20 @@ function ns.RareSpots(area)
     local list = spots[area]
     if not list then
         list = {}
-        for _, spawn in ipairs(DATA[area]) do
-            if alive(area, spawn[1]) then
-                local home
-                for _, spot in ipairs(list) do
-                    local first = spot.spawns[1]
-                    if math.abs(first[2] - spawn[2]) < SAME_SPOT and math.abs(first[3] - spawn[3]) < SAME_SPOT then
-                        home = spot
-                        break
-                    end
+        for _, spawn in ipairs(answers[area].spawns) do
+            local home
+            for _, spot in ipairs(list) do
+                local first = spot.spawns[1]
+                if math.abs(first[2] - spawn[2]) < SAME_SPOT and math.abs(first[3] - spawn[3]) < SAME_SPOT then
+                    home = spot
+                    break
                 end
-                if home then
-                    home.spawns[#home.spawns + 1] = spawn
-                else
-                    list[#list + 1] = { x = spawn[2] / 10000, y = spawn[3] / 10000, spawns = { spawn },
-                        crop = CROP, scale = SCALE, enter = spotEnter }
-                end
+            end
+            if home then
+                home.spawns[#home.spawns + 1] = spawn
+            else
+                list[#list + 1] = { x = spawn[2] / 10000, y = spawn[3] / 10000, spawns = { spawn },
+                    crop = CROP, scale = SCALE, enter = spotEnter, area = area }
             end
         end
         for _, spot in ipairs(list) do spot.texture = ALIVE end

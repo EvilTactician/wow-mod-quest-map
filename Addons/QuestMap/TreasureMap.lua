@@ -22,6 +22,7 @@ local MAP_AGE = 30                 -- seconds an answer serves the world map
 local OPEN_AGE = 5                 -- ... and on opening the map
 local MINIMAP_AGE = 60             -- ... and the minimap, before asking again
 local FADE = 0.25                  -- seconds an outline takes to fade in or out on hover
+local STEP = 0.05                  -- seconds between checks of what the map shows
 
 local abs, floor, min, max = math.abs, math.floor, math.min, math.max
 local format, concat, sort, tonumber, GetTime = string.format, table.concat, table.sort, tonumber, GetTime
@@ -37,6 +38,7 @@ local dirty = true
 local shownArea, shownAt
 local hovered                      -- the group of the pin under the cursor
 local fading = false               -- some outline is still on its way in or out
+local elapsedSince = 0
 
 local circle = {}
 for i = 0, STEPS - 1 do
@@ -248,6 +250,10 @@ local function ensure(area, maxAge)
     if now < holdUntil or (answer and now - answer.time < maxAge) or (asked[area] and now < asked[area]) then
         return
     end
+    -- An answer that never came in is given up.
+    for id, waiting in pairs(incoming) do
+        if waiting.area == area then incoming[id] = nil end
+    end
     asked[area] = now + TIMEOUT
     requests = requests + 1
     SendAddonMessage(PREFIX, "T:chest" .. requests .. ":" .. area, "WHISPER", UnitName("player"))
@@ -399,10 +405,15 @@ local function draw(area, level, scale)
 end
 
 local function update(_, elapsed)
+    if fading and not ns.db.treasurePaths then fade(elapsed) end
+    -- A new map is drawn at once; the rest is checked every STEP.
+    local area, level = (GetCurrentMapAreaID() or 0) - 1, GetCurrentMapDungeonLevel()
+    elapsedSince = elapsedSince + elapsed
+    if elapsedSince < STEP and not dirty and area == drawnArea and level == drawnLevel then return end
+    elapsedSince = 0
     local map = DragonUI and DragonUI.WorldMap
     local scale = map and map.canvasScale or 1
-    local area = (GetCurrentMapAreaID() or 0) - 1
-    local level, size, width = GetCurrentMapDungeonLevel(), ns.db.mapSize, WorldMapButton:GetWidth()
+    local size, width = ns.db.mapSize, WorldMapButton:GetWidth()
 
     if ns.char.treasures and level == 0 and QuestMapAreas[area] then
         if area ~= shownArea then shownArea, shownAt = area, GetTime() end
@@ -418,7 +429,6 @@ local function update(_, elapsed)
         draw(area, level, scale)
         ns.RedrawPaths()
     end
-    if fading and not ns.db.treasurePaths then fade(elapsed) end
 end
 
 -- Minimap ------------------------------------------------------------------------------------

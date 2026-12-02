@@ -72,11 +72,10 @@ What it does:
   are places no zone map shows (instances, game events, scripted spawns). Toggle: **Show Quest Item
   Drops** in DragonUI's map filter menu, or in the QuestMap > Quests settings. Needs the module's `I`
   request.
-- Rares and rare elites on the world map, off until you tick **Show Rares/Elites** in DragonUI's map
+- Rares and rare elites on the world map, off until you tick **Show Rares** in DragonUI's map
   filter menu or in the QuestMap > Rares settings (each character has its own setting). A skull
-  marks each place a rare can spawn, but only while the server says that rare is alive (a killed
-  one has no skull until it respawns), and hovering it draws the patrol path in red. The server
-  tells which rares are alive, never where they are. The tooltip gives its name, level and
+  marks the spawn point each rare that is alive is up at, as the server says (a killed one has no
+  skull until it respawns), and hovering it draws the patrol path in red. The tooltip gives its name, level and
   creature type. The skulls are on the minimap too (a setting of its own). Needs the module's `R` request.
 - Treasure chests that are up now on the world map. Chests close together share one icon in the
   middle of them, with a gold outline around them while it is hovered (or always, in the settings).
@@ -163,16 +162,22 @@ A:<req>:<map area>       -> AR:<req>:<map area>:<givers>, AD:<req>:<rows>..., AE
     G,<n>,<x>,<y>,<name>                    a quest giver; x, y in 1/10000 of the map
     Q,<n>,<quest>,<level>,<flags>,<title>   one of giver n's quests; flags 1 repeatable, 2 trivial
                                             4 daily, 8 weekly, 16 monthly, 32 event, 64 PvP, 128 object
-I:<req>:<map area>       -> IR:<req>:<map area>:<quests>, ID:<req>:<rows>..., IE:<req>
-    I,<quest>,<level>,<flags>,<title>       a quest started by an item, which you can take and hold
-                                            no item of; the same list on every map you can see
+I:<req>:<map area>:<quest>,<quest>,...
+                         -> IR:<req>:<map area>:<quests>, ID:<req>:<rows>..., IE:<req>
+    I,<quest>,<level>,<flags>,<title>       one of the asked quests, started by an item, which you
+                                            can take and hold no item of; none on a map you can't
+                                            see yet. The addon asks about its quests for that map
 T:<req>:<map area>       -> TR:<req>:<map area>:<chests>, TD:<req>:<rows>..., TE:<req>
     N,<entry>,<skill>,<key>,<name>          a kind of treasure chest: Lockpicking it needs (0 none)
                                             and its key item's name ("-" none)
     C,<entry>,<x>,<y>                       a chest of that kind that is up now
 TG:0                                        unasked: a treasure chest near you is gone (sent to
                                             players who have sent a T request)
+R:<req>:<map area>       -> RR:<req>:<map area>:<count>, RD:<req>:<rows>..., RE:<req>
+    <entry>,<x>,<y>                         a rare that is alive now, at the spawn point it is up at
 ```
+
+The protocol version is 2: `I` carries the quests asked about, and `R` rows the place.
 
 Dalaran has a map for each floor: ask for `504001` (the city) or `504002` (the Underbelly), the
 area id * 1000 + `GetCurrentMapDungeonLevel()`. DragonUI doesn't ask for these.

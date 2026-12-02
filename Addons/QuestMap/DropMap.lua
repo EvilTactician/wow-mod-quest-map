@@ -17,6 +17,9 @@ local DELAY = 0.2                  -- before asking, so flipping through maps as
 local TIMEOUT = 5                  -- an unanswered request may be repeated after this
 local RETRY = 1.5                  -- after "busy"
 local MAP_AGE = 30                 -- seconds an answer serves the world map
+local OPEN_AGE = 5                 -- ... and on opening the map
+local STEP = 0.05                  -- seconds between checks of what the map shows
+local MAX_ASK = 200                -- characters of quest ids one request holds at most
 local SKULL = 1.25                 -- a rare's skull, in map icon sizes (RareMap.lua)
 local SOURCES = 8                  -- a tooltip names this many sources of a quest
 local FADE = 0.25                  -- seconds a path takes to fade in or out on hover
@@ -33,6 +36,8 @@ local drawn = {}                   -- what they were last drawn for
 local dirty = true
 local shownArea, shownAt
 local hovered                      -- the item of the pin under the cursor
+local elapsedSince = 0
+local questLists = {}              -- area -> the quest ids asked about there, "id,id,..."
 
 -- Settings -----------------------------------------------------------------------------------
 
@@ -90,14 +95,53 @@ local function receive(message)
     end
 end
 
+-- The quests the server is asked about for an area: those its drops start, and those its rares'
+-- loot does (for their tooltips).
+local function questList(area)
+    local list = questLists[area]
+    if list then return list end
+    local ids, seen = {}, {}
+    local function add(id)
+        if not seen[id] then
+            seen[id] = true
+            ids[#ids + 1] = id
+        end
+    end
+    for _, row in ipairs(DATA[area] or {}) do add(row[1]) end
+    for _, spawn in ipairs(RARES[area] or {}) do
+        for _, drop in ipairs(RARE_QUESTS[spawn[1]] or {}) do add(drop[1]) end
+    end
+    table.sort(ids)
+    list = table.concat(ids, ",")
+    if #list > MAX_ASK then -- far more than any map has; cut on a whole id
+        list = list:sub(1, MAX_ASK + 1):match("^(.*),") or ""
+    end
+    questLists[area] = list
+    return list
+end
+
 local function ensure(area)
     local now, answer = GetTime(), answers[area]
     if now < holdUntil or (answer and now - answer.time < MAP_AGE) or (asked[area] and now < asked[area]) then
         return
     end
+    local list = questList(area)
+    if list == "" then return end
+    -- An answer that never came in is given up.
+    for id, waiting in pairs(incoming) do
+        if waiting.area == area then incoming[id] = nil end
+    end
     asked[area] = now + TIMEOUT
     requests = requests + 1
-    SendAddonMessage(PREFIX, "I:drop" .. requests .. ":" .. area, "WHISPER", UnitName("player"))
+    SendAddonMessage(PREFIX, "I:drop" .. requests .. ":" .. area .. ":" .. list, "WHISPER", UnitName("player"))
+end
+
+-- Answers older than `age` seconds are asked for again.
+local function expire(age)
+    local limit = GetTime() - age
+    for _, answer in pairs(answers) do
+        if answer.time < limit then answer.time = -MAP_AGE end
+    end
 end
 
 -- Quests changed: what was answered no longer holds. Wait for the server to catch up.
@@ -206,9 +250,11 @@ local function pinLeave(self)
 end
 
 -- The rows a rare's tooltip gets (RareMap.lua): every quest its loot starts, greyed when you
--- can't take it now.
-function ns.AddRareQuestLines(tip, entry)
-    local answer = answers[shownArea]
+-- can't take it now, as the server last said for that area.
+function ns.AddRareQuestLines(tip, entry, area)
+    local answer = area and answers[area]
+    -- A minimap skull's area may not have been asked about yet; the next hover has it.
+    if area and not answer and RARE_QUESTS[entry] then ensure(area) end
     for _, drop in ipairs(RARE_QUESTS[entry] or {}) do
         local id, title, level, chance = unpack(drop)
         local quest = answer and answer.quests[id]
@@ -244,9 +290,9 @@ end
 local function skullOf(area, row)
     if not ns.char.rares then return end
     local best, bestSq
-    for _, spawn in ipairs(RARES[area] or {}) do
+    for _, spawn in ipairs(ns.RareSpawns(area) or {}) do
         for _, drop in ipairs(RARE_QUESTS[spawn[1]] or {}) do
-            if drop[1] == row[1] and ns.RareAlive(area, spawn[1]) then
+            if drop[1] == row[1] then
                 local dx, dy = spawn[2] - row[3], spawn[3] - row[4]
                 local distanceSq = dx * dx + dy * dy
                 if not bestSq or distanceSq < bestSq then best, bestSq = spawn, distanceSq end
@@ -318,10 +364,15 @@ local function draw(area, scale)
 end
 
 local function update(_, elapsed)
+    fade(elapsed)
+    -- A new map is drawn at once; the rest is checked every STEP.
+    local area, level = (GetCurrentMapAreaID() or 0) - 1, GetCurrentMapDungeonLevel()
+    elapsedSince = elapsedSince + elapsed
+    if elapsedSince < STEP and not dirty and area == drawn.area and level == drawn.level then return end
+    elapsedSince = 0
     local map = DragonUI and DragonUI.WorldMap
     local scale = map and map.canvasScale or 1
-    local area = (GetCurrentMapAreaID() or 0) - 1
-    local level, size = GetCurrentMapDungeonLevel(), ns.db.mapSize
+    local size = ns.db.mapSize
     if area ~= shownArea then shownArea, shownAt = area, GetTime() end
     if DATA[area] and level == 0 and ns.char.drops and GetTime() - shownAt >= DELAY then ensure(area) end
 
@@ -337,7 +388,6 @@ local function update(_, elapsed)
         draw(area, scale)
         ns.RedrawPaths()
     end
-    fade(elapsed)
 end
 
 -- Setup --------------------------------------------------------------------------------------
@@ -350,6 +400,7 @@ function ns.HookDrops()
     frame:SetScript("OnUpdate", update)
     -- Looting the item or finishing a quest while the map was closed shows on the next opening.
     frame:SetScript("OnShow", function()
+        expire(OPEN_AGE)
         dirty = true
         for _, item in ipairs(shown) do item.opacity = 0 end
     end)
