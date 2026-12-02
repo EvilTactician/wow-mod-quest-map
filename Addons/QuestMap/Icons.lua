@@ -113,7 +113,11 @@ function ns.RefreshWorldIcons()
     dirty = true
 end
 
--- Turn-in pins -------------------------------------------------------------------------------
+-- Quest objective and turn-in pins -----------------------------------------------------------
+
+-- The numbered circle fills two thirds of its textures, and the glow around a picked one is
+-- 50 to their 32.
+local CIRCLE_BOX, GLOW_BOX = 1.5, 1.5 * 50 / 32
 
 -- Fades a button's own textures out or back in, leaving its glows and our icon alone.
 local function fadeArt(button, alpha, ...)
@@ -153,7 +157,45 @@ local function isTurnIn(button)
     return button and button.type and button.type ~= QUEST_POI_NUMERIC
 end
 
-local function restyleTurnIns()
+local function resize(texture, size)
+    if texture then
+        texture:ClearAllPoints()
+        texture:SetPoint("CENTER", texture:GetParent(), "CENTER", 0, 0)
+        texture:SetWidth(size)
+        texture:SetHeight(size)
+    end
+end
+
+-- Sizes a numbered circle's textures, not the button: its place on the map is an offset in its
+-- own scale.
+local function sizeNumber(button, size)
+    local ring = button.normalTexture or button.ring
+    if not ring or button.duiFlashTime then return end -- DragonUI sizes a flashing one
+    local scale = button:GetEffectiveScale()
+    local box = size * CIRCLE_BOX / scale
+    -- DragonUI resets its own pins' number alone, so that is checked too.
+    if math.abs(ring:GetWidth() - box) <= 0.1
+        and (not button.icon or math.abs(button.icon:GetWidth() - box) <= 0.1) then return end
+    resize(ring, box)
+    resize(button.pushedTexture or button.ringPushed, box)
+    resize(button.highlightTexture or button.ringHighlight, box)
+    resize(button.number, box)
+    -- DragonUI's own pins (a held map) draw the number as their icon.
+    if button.icon then
+        button.icon:SetWidth(box)
+        button.icon:SetHeight(box)
+    end
+    local glow = button.selectionGlow or button.glow
+    if glow then
+        glow:SetWidth(size * GLOW_BOX / scale)
+        glow:SetHeight(size * GLOW_BOX / scale)
+    end
+    -- Hovering and clicking cover the circle.
+    local inset = (button:GetWidth() - size / scale) / 2
+    button:SetHitRectInsets(inset, inset, inset, inset)
+end
+
+local function restylePOIs()
     -- The same size on screen as the quest giver pins.
     local map = DragonUI and DragonUI.WorldMap
     local unit = map and map.canvasScale and WorldMapButton:GetEffectiveScale() / map.canvasScale
@@ -164,18 +206,28 @@ local function restyleTurnIns()
     for i = 1, WorldMapFrame.numQuests or 0 do
         local row = _G["WorldMapQuestFrame" .. i]
         local button = row and row.poiIcon
-        if isTurnIn(button) then showTurnIn(button, size) end
+        if isTurnIn(button) then
+            showTurnIn(button, size)
+        elseif button then
+            sizeNumber(button, size)
+        end
     end
-    -- Blizzard's twin of a picked turn-in.
+    -- Blizzard's twin of a picked pin.
     local swap = QUEST_POI_SWAP_BUTTONS and QUEST_POI_SWAP_BUTTONS.WorldMapPOIFrame
     local quest = swap and swap:IsShown() and swap.quest
-    if quest and isTurnIn(quest.poiIcon) then showTurnIn(swap, size) end
+    if quest and isTurnIn(quest.poiIcon) then
+        showTurnIn(swap, size)
+    elseif quest then
+        hideTurnIn(swap)
+        sizeNumber(swap, size)
+    end
 
     for _, pin in ipairs(heldPins) do
         if pin.duiStyle == "complete" and pin.row then
             showTurnIn(pin, size)
         else
             hideTurnIn(pin)
+            sizeNumber(pin, size)
         end
     end
 end
@@ -202,7 +254,7 @@ local function restyle()
         end
     end
     dirty = false
-    restyleTurnIns()
+    restylePOIs()
 end
 
 -- The icons in front of the quests in DragonUI's pin tooltips.

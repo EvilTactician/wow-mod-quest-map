@@ -1,5 +1,7 @@
 -- QuestMap: quest giver icons on the minimap, and the paths of moving quest givers on the world
--- map and the minimap. (The world map's icons are DragonUI's pins, restyled in Icons.lua.)
+-- map and the minimap. (The world map's icons are DragonUI's pins, restyled in Icons.lua.) The
+-- world map's outlines of quest item drops (DropMap.lua) and of treasure chests
+-- (TreasureMap.lua) are drawn here too.
 --
 -- The paths are precomputed (Data.lua). Which givers have a quest for you comes from the server
 -- module mod-quest-map. The world map is redrawn only when what it shows changes; the minimap
@@ -62,6 +64,8 @@ local miniStale = true
 local miniPins, pinsUsed = {}, 0
 local servicePins, servicesUsed = {}, 0
 local floorPins, floorUsed = {}, 0
+local spotPins, spotsUsed = {}, 0  -- the minimap's rare skulls and treasure chests
+local spotsDrawn = {}              -- what they were last placed from
 local indoors, zooming = false, false
 local last = {}            -- what the minimap was last drawn from
 local maskEdges, maskKey = {}, nil
@@ -77,8 +81,28 @@ local function pixelScale(frame)
     return UIParent:GetEffectiveScale() / frame:GetEffectiveScale()
 end
 
+local opacities = {}       -- route -> how far a quest item drop's path has faded in, 0 to 1
+local faded = {}           -- scratch: a colour at such an opacity
+
 local function colorOf(key)
-    return key == hoveredKey and HIGHLIGHT or COLOR
+    local color = key == hoveredKey and HIGHLIGHT or COLOR
+    local opacity = opacities[key]
+    if not opacity or opacity == 1 then return color end
+    faded[1], faded[2], faded[3], faded[4] = color[1], color[2], color[3], color[4] * opacity
+    return faded
+end
+
+-- Reads the opacity of each drop and treasure outline to show, calling add(name, route) once for
+-- each. Quests dropped by the same creatures share their paths: the most visible one counts.
+local function dropPaths(area, add)
+    wipe(opacities)
+    local function visit(name, route, opacity)
+        local known = opacities[route]
+        opacities[route] = math.max(known or 0, opacity)
+        if not known and add then add(name, route) end
+    end
+    ns.EachDropPath(area, visit)
+    ns.EachTreasurePath(area, visit)
 end
 
 -- Which paths --------------------------------------------------------------------------------
@@ -149,7 +173,7 @@ local function drawWorld()
     local shape = world.shape
     shape.left, shape.right, shape.top, shape.bottom = margin, w - margin, margin, h - margin
 
-    eachRoute(shownArea, function(name, route)
+    local function add(name, route)
         local cache = worldShapes[route]
         if not cache or cache.w ~= w or cache.h ~= h or cache.width ~= width then
             cache = { w = w, h = h, width = width }
@@ -165,7 +189,12 @@ local function drawWorld()
         for r = 1, #cache do
             ns.Add(world, name, route, cache[r], #cache[r], width, colorOf(route))
         end
-    end)
+    end
+    wipe(opacities) -- the givers' paths are drawn whole
+    eachRoute(shownArea, add)
+    dropPaths(shownArea, add)
+    -- A path shared by several drops was added at the first one's opacity.
+    for route in pairs(opacities) do ns.Recolor(world, route, colorOf(route)) end
     ns.Finish(world)
 end
 
@@ -516,6 +545,102 @@ local function drawServices()
     servicesUsed = count
 end
 
+-- Rares and treasure chests on the minimap --------------------------------------------------
+
+local function hideSpots()
+    for i = 1, spotsUsed do spotPins[i]:Hide() end
+    spotsUsed = 0
+    spotsDrawn.x = nil
+end
+
+local function spotEnter(self)
+    self.spot.enter(self)
+end
+
+local function spotPin(index)
+    local pin = spotPins[index]
+    if not pin then
+        -- Plain frames, so add-ons that gather the minimap's buttons leave them alone.
+        pin = CreateFrame("Frame", nil, Minimap)
+        pin.texture = pin:CreateTexture(nil, "OVERLAY")
+        pin.texture:SetAllPoints(pin)
+        pin:EnableMouse(true)
+        pin:SetScript("OnEnter", spotEnter)
+        pin:SetScript("OnLeave", pinLeave)
+        spotPins[index] = pin
+    end
+    return pin
+end
+
+-- Their places come from RareMap.lua and TreasureMap.lua. The pins are moved only when
+-- something has changed by a visible amount.
+local function drawSpots()
+    local map = MAPS[homeArea]
+    if not map then return hideSpots() end
+    local rares, chests = ns.RareSpots(homeArea), ns.TreasureSpots(homeArea)
+    if not (rares or chests) then return hideSpots() end
+    local px, py, mapId = playerPosition()
+    if not px or mapId ~= map[1] then return hideSpots() end
+
+    local w, h = Minimap:GetWidth(), Minimap:GetHeight()
+    local yards = (indoors and INDOORS or OUTDOORS)[Minimap:GetZoom()]
+    if not yards or w <= 0 or h <= 0 then return end
+    local k = w / yards
+    local facing = GetCVar("rotateMinimap") == "1" and GetPlayerFacing() or 0
+    local size = db.minimapSize * pixelScale(Minimap)
+    local square = GetMinimapShape and GetMinimapShape() == "SQUARE"
+    local round = math.min(w, h) / 2 * (minimapMask() and 0.86 or 1)
+
+    local d = spotsDrawn
+    if d.x and abs(px - d.x) * k < 0.3 and abs(py - d.y) * k < 0.3 and abs(facing - d.facing) < 0.01
+        and k == d.k and size == d.size and square == d.square and round == d.round
+        and rares == d.rares and chests == d.chests then
+        return
+    end
+    d.x, d.y, d.facing, d.k, d.size, d.square, d.round, d.rares, d.chests =
+        px, py, facing, k, size, square, round, rares, chests
+
+    local c, s = cos(facing), sin(facing)
+    local left, spanX, top, spanY = map[2], map[3] - map[2], map[4], map[5] - map[4]
+    local level = Minimap:GetFrameLevel()
+    local count = 0
+    for index = 1, 2 do
+        local list
+        if index == 1 then list = rares else list = chests end
+        for _, spot in ipairs(list or {}) do
+            local dx = (-(left + spot.x * spanX) - px) * k
+            local dy = (-(top + spot.y * spanY) - py) * k
+            local x, y = dx * c - dy * s, dx * s + dy * c
+            local iconSize = size * spot.scale
+            local inside
+            if square then
+                inside = abs(x) <= w / 2 - iconSize * 0.3 and abs(y) <= h / 2 - iconSize * 0.3
+            else
+                local radius = round - iconSize * 0.3
+                inside = x * x + y * y <= radius * radius
+            end
+            if inside then
+                count = count + 1
+                local pin = spotPin(count)
+                if pin.spot ~= spot then
+                    pin.spot = spot
+                    pin.texture:SetTexture(spot.texture)
+                    pin.texture:SetTexCoord(spot.crop, 1 - spot.crop, spot.crop, 1 - spot.crop)
+                    if GameTooltip:GetOwner() == pin then GameTooltip:Hide() end
+                end
+                pin:SetWidth(iconSize)
+                pin:SetHeight(iconSize)
+                pin:SetFrameLevel(level + 4) -- above the service icons, below the quest givers
+                pin:ClearAllPoints()
+                pin:SetPoint("CENTER", Minimap, "CENTER", x, -y)
+                pin:Show()
+            end
+        end
+    end
+    for i = count + 1, spotsUsed do spotPins[i]:Hide() end
+    spotsUsed = count
+end
+
 -- Asks the server for a map's quest givers, unless the answer at hand is recent enough.
 local function ensure(area, maxAge)
     if not (area and MAPS[area]) then return end
@@ -614,14 +739,16 @@ local function updateHover()
     if key == hoveredKey and (not key or layer == hoveredLayer) then return end
 
     if hoveredKey then
-        ns.Recolor(world, hoveredKey, COLOR)
-        ns.Recolor(mini, hoveredKey, COLOR)
+        local last = hoveredKey
+        hoveredKey = nil
+        ns.Recolor(world, last, colorOf(last))
+        ns.Recolor(mini, last, colorOf(last))
         tooltip:Hide()
     end
     hoveredKey, hoveredLayer = key, layer
     if key then
-        ns.Recolor(world, key, HIGHLIGHT)
-        ns.Recolor(mini, key, HIGHLIGHT)
+        ns.Recolor(world, key, colorOf(key))
+        ns.Recolor(mini, key, colorOf(key))
         -- The full screen world map hides UIParent, so there the tooltip belongs to the map.
         local parent = layer == world and WorldMapFrame or UIParent
         tooltip:SetParent(parent)
@@ -639,9 +766,26 @@ local function unescape(text)
     return (text:gsub("%%(%x%x)", function(hex) return string.char(tonumber(hex, 16)) end))
 end
 
+-- The world map's paths alone.
+function ns.RedrawPaths()
+    if world.frame:IsVisible() and shownArea then drawWorld() end
+end
+
+-- Drops what was worked out to draw a path that won't be shown again.
+function ns.ForgetPath(route)
+    decoded[route], worldShapes[route] = nil, nil
+end
+
+-- Recolours the drop and treasure outlines on the world map as they fade.
+function ns.FadePaths()
+    if not (world.frame:IsVisible() and shownArea) then return end
+    dropPaths(shownArea)
+    for route in pairs(opacities) do ns.Recolor(world, route, colorOf(route)) end
+end
+
 -- After a setting changed.
 function ns.Redraw()
-    if world.frame:IsVisible() and shownArea then drawWorld() end
+    ns.RedrawPaths()
     miniStale = true
     ns.RefreshWorldIcons()
 end
@@ -693,6 +837,7 @@ end
 local function invalidate()
     for _, answer in pairs(answers) do answer.time = -MINIMAP_AGE end
     holdUntil = GetTime() + 1
+    ns.InvalidateDrops()
 end
 
 -- Frames -------------------------------------------------------------------------------------
@@ -741,16 +886,19 @@ local function updateMini(_, delta)
     if miniElapsed < STEP then return end
     miniElapsed = 0
     local paths = db.enabled and db.minimap
-    if IsInInstance() or not (paths or db.pins or ns.char.serviceMinimap) then
+    local spots = (ns.char.rares and ns.char.rareMinimap) or (ns.char.treasures and ns.char.treasureMinimap)
+    if IsInInstance() or not (paths or db.pins or ns.char.serviceMinimap or spots) then
         clearMini()
         hidePins(1)
         hideServices(1)
+        hideSpots()
         return
     end
     if rehome and not WorldMapFrame:IsShown() then setHome() end
     if db.pins or DATA[homeArea] then ensure(homeArea, MINIMAP_AGE) end
     drawPins()
     drawServices()
+    drawSpots()
     if paths then drawMini() else clearMini() end
     updateHover()
 end
@@ -790,6 +938,9 @@ events:SetScript("OnEvent", function(self, event, arg1, arg2, _, sender)
         mini.frame:SetScript("OnUpdate", updateMini)
         ns.HookWorldMap()
         ns.HookServices()
+        ns.HookRares()
+        ns.HookDrops()
+        ns.HookTreasures()
         ns.BuildOptions()
     elseif event == "PLAYER_ENTERING_WORLD" or event == "ZONE_CHANGED_NEW_AREA" then
         rehome = true
