@@ -19,6 +19,10 @@ shows, and the server answers with the ones whose quests you can take right now.
 - **mod-individual-progression.** Givers that IP's visibility scripts (`npc_ipp_*`, `gobject_ipp_*`)
   hide at your progression are left out, and so is Outland before TBC and Northrend before WotLK.
   Quests that IP gates by condition are covered by the conditions check.
+- **Quests started by items.** The module also tells the addon which item-started quests you can
+  take, so that it can show where their items drop.
+- **Treasure chests.** The module tells the addon which treasure chests are up right now on a zone
+  map, near a player or not: picked by their spawn pool and not looted and waiting to respawn.
 - **Repeatable and trivial quests** are flagged, so the addon can draw a blue "!" or hide the grey
   low-level ones (`Quests.LowLevelHideDiff`).
 
@@ -61,15 +65,37 @@ What it does:
 
 - Quest giver icons on the minimap, with an icon for each kind of quest.
 - The paths of moving quest givers on the world map and the minimap.
+- Quests started by a looted item (from a creature, a chest or other object, or a container found
+  on either) on the world map: one icon per quest and zone, and when the item drops at several
+  spawn points, a gold outline around them while the icon is hovered (or always, in the settings). A rare that drops one has the icon beside its skull and
+  names the quest in its tooltip. Items dropped by more than 10 kinds of creature are left out, as
+  are places no zone map shows (instances, game events, scripted spawns). Toggle: **Show Quest Item
+  Drops** in DragonUI's map filter menu, or in the QuestMap > Quests settings. Needs the module's `I`
+  request.
+- Rares and rare elites on the world map, off until you tick **Show Rares/Elites** in DragonUI's map
+  filter menu or in the QuestMap > Rares settings (each character has its own setting). A skull
+  marks each place a rare can spawn, but only while the server says that rare is alive (a killed
+  one has no skull until it respawns), and hovering it draws the patrol path in red. The server
+  tells which rares are alive, never where they are. The tooltip gives its name, level and
+  creature type. The skulls are on the minimap too (a setting of its own). Needs the module's `R` request.
+- Treasure chests that are up now on the world map. Chests close together share one icon in the
+  middle of them, with a gold outline around them while it is hovered (or always, in the settings).
+  The tooltip names them and what opens the locked ones. The list is asked for again every 30
+  seconds while the map is open, and after a chest near you is looted away. Toggle: **Show Treasure Chests** in DragonUI's map filter menu, or
+  in the QuestMap > Treasures settings (each character has its own setting, off until ticked). Each
+  chest is on the minimap too (a setting of its own), asked for again every 60 seconds. Counted
+  as treasure: chests, footlockers, strongboxes, lockboxes, coffers, trunks and caches whose loot
+  isn't only quest items. Needs the module's `T` request.
 - With DragonUI (optional dependency): restyles the world map's quest giver and turn-in pins, draws
   Dalaran's quest givers, and adds service icons (trainers, vendors, mailboxes and more) with
   toggles in the map filter menu. The quest giver pins need a DragonUI version that shows this
   module's quest givers.
-- Settings: `/qm` or Interface > AddOns > QuestMap.
+- Settings: `/qm` or Interface > AddOns > QuestMap. Icon sizes and line width are on the first page;
+  everything about quests is under **Quests**.
 
 ### Rebuilding the addon's data
 
-`Data.lua`, `Quests.lua` and `Places.lua` were generated from one server's world database. If yours
+`Data.lua`, `Quests.lua`, `Places.lua`, `Rares.lua` and `Drops.lua` were generated from one server's world database. If yours
 differs, rebuild them with Python 3 from `Addons/QuestMap/tools`, then copy the addon to the client
 again:
 
@@ -77,6 +103,8 @@ again:
 python generate_data.py      # paths of moving quest givers
 python generate_quests.py    # quest kinds
 python generate_places.py    # trainers, vendors and other services
+python generate_rares.py     # rare spawn points and their paths
+python generate_drops.py     # where items that start quests drop
 ```
 
 The scripts only read the database. Their defaults are a local Windows install: use `--help` to see
@@ -94,6 +122,8 @@ and is not covered by this repository's MIT license:
 - Quest icons from DialogueUI and Questie (the monthly icon is a recoloured one).
 - Class icons cut from JiberishIcons.
 - Vendor item lists from Questie.
+- Rare skull icons from AzeriteUI.
+- Treasure chest icon from Questie-335.
 - Service icons based on World of Warcraft artwork, (c) Blizzard Entertainment.
 
 ## Changes in this fork
@@ -106,6 +136,9 @@ Based on upstream commit `3e37483`.
 | Quest kind flags added to the `Q` row: 4 daily, 8 weekly, 16 monthly, 32 event, 64 PvP, 128 object. | `src/QuestMap.cpp` |
 | Quest givers in Dalaran, which showed on no map before: each floor is its own area, `504001` (city) and `504002` (Underbelly). | `src/QuestMap.cpp` |
 | The QuestMap client addon. | `Addons/QuestMap` |
+| Rare spawns, patrol paths and kill marks on the addon's world map. | `Addons/QuestMap` |
+| Quests started by looted items on the addon's world map, with the `I` request that lists the ones you can take. | `src/QuestMap.cpp`, `Addons/QuestMap` |
+| Treasure chests that are up now on the addon's world map, with the `T` request that lists them. | `src/QuestMap.cpp`, `Addons/QuestMap` |
 
 Flags 1 and 2 and the protocol version (1) are unchanged, so clients made for the original module
 keep working.
@@ -130,6 +163,15 @@ A:<req>:<map area>       -> AR:<req>:<map area>:<givers>, AD:<req>:<rows>..., AE
     G,<n>,<x>,<y>,<name>                    a quest giver; x, y in 1/10000 of the map
     Q,<n>,<quest>,<level>,<flags>,<title>   one of giver n's quests; flags 1 repeatable, 2 trivial
                                             4 daily, 8 weekly, 16 monthly, 32 event, 64 PvP, 128 object
+I:<req>:<map area>       -> IR:<req>:<map area>:<quests>, ID:<req>:<rows>..., IE:<req>
+    I,<quest>,<level>,<flags>,<title>       a quest started by an item, which you can take and hold
+                                            no item of; the same list on every map you can see
+T:<req>:<map area>       -> TR:<req>:<map area>:<chests>, TD:<req>:<rows>..., TE:<req>
+    N,<entry>,<skill>,<key>,<name>          a kind of treasure chest: Lockpicking it needs (0 none)
+                                            and its key item's name ("-" none)
+    C,<entry>,<x>,<y>                       a chest of that kind that is up now
+TG:0                                        unasked: a treasure chest near you is gone (sent to
+                                            players who have sent a T request)
 ```
 
 Dalaran has a map for each floor: ask for `504001` (the city) or `504002` (the Underbelly), the

@@ -4,15 +4,13 @@ local _, ns = ...
 
 local panel
 
-local function checkbox(name, label, key, y)
-    local box = CreateFrame("CheckButton", "QuestMapOption" .. name, panel, "InterfaceOptionsCheckButtonTemplate")
+-- A tick box on a page, reading and writing through get() and set(value).
+local function checkbox(page, name, label, y, get, set)
+    local box = CreateFrame("CheckButton", "QuestMapOption" .. name, page, "InterfaceOptionsCheckButtonTemplate")
     box:SetPoint("TOPLEFT", 16, y)
     _G[box:GetName() .. "Text"]:SetText(label)
-    box:SetScript("OnShow", function(self) self:SetChecked(ns.db[key]) end)
-    box:SetScript("OnClick", function(self)
-        ns.db[key] = self:GetChecked() and true or false
-        ns.Redraw()
-    end)
+    box:SetScript("OnShow", function(self) self:SetChecked(get()) end)
+    box:SetScript("OnClick", function(self) set(self:GetChecked() and true or false) end)
 end
 
 local function slider(name, label, key, low, high, y)
@@ -101,6 +99,111 @@ local function buildServicePage(group)
     InterfaceOptions_AddCategory(page)
 end
 
+local function buildRarePage()
+    local page = CreateFrame("Frame", "QuestMapRareOptions", InterfaceOptionsFramePanelContainer)
+    page.name, page.parent = "Rares", "QuestMap"
+    page:Hide()
+
+    local title = page:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
+    title:SetPoint("TOPLEFT", 16, -16)
+    title:SetText("Rares and rare elites")
+
+    checkbox(page, "Rares", "Show Rares/Elites on the world map", -44,
+        function() return ns.char.rares end, ns.SetRaresShown)
+    checkbox(page, "RarePaths", "Always show their paths (otherwise only on hover)", -68,
+        function() return ns.db.rarePaths end,
+        function(shown)
+            ns.db.rarePaths = shown
+            ns.RefreshRares()
+        end)
+    checkbox(page, "RareMinimap", "Show them on the minimap too", -92,
+        function() return ns.char.rareMinimap end,
+        function(shown) ns.char.rareMinimap = shown end)
+
+    InterfaceOptions_AddCategory(page)
+end
+
+local function buildTreasurePage()
+    local page = CreateFrame("Frame", "QuestMapTreasureOptions", InterfaceOptionsFramePanelContainer)
+    page.name, page.parent = "Treasures", "QuestMap"
+    page:Hide()
+
+    local title = page:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
+    title:SetPoint("TOPLEFT", 16, -16)
+    title:SetText("Treasure chests")
+
+    checkbox(page, "Treasures", "Show treasure chests on the world map", -44,
+        function() return ns.char.treasures end, ns.SetTreasuresShown)
+    checkbox(page, "TreasurePaths", "Always show their outlines (otherwise only on hover)", -68,
+        function() return ns.db.treasurePaths end,
+        function(shown)
+            ns.db.treasurePaths = shown
+            ns.RedrawPaths()
+        end)
+    checkbox(page, "TreasureMinimap", "Show them on the minimap too", -92,
+        function() return ns.char.treasureMinimap end,
+        function(shown) ns.char.treasureMinimap = shown end)
+
+    local note = page:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    note:SetPoint("TOPLEFT", 20, -128)
+    note:SetWidth(360)
+    note:SetJustifyH("LEFT")
+    note:SetText("|TInterface\\AddOns\\QuestMap\\textures\\treasures\\chest:14:14|t  The chests that are up "
+        .. "right now. Ones close together share an icon, and the outline goes around them.")
+
+    InterfaceOptions_AddCategory(page)
+end
+
+local function buildQuestPage()
+    local page = CreateFrame("Frame", "QuestMapQuestOptions", InterfaceOptionsFramePanelContainer)
+    page.name, page.parent = "Quests", "QuestMap"
+    page:Hide()
+
+    local function header(text, y)
+        local line = page:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+        line:SetPoint("TOPLEFT", 16, y)
+        line:SetText(text)
+    end
+    -- One of the account's settings.
+    local function setting(name, label, key, y)
+        checkbox(page, name, label, y, function() return ns.db[key] end, function(value)
+            ns.db[key] = value
+            ns.Redraw()
+        end)
+    end
+
+    local title = page:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
+    title:SetPoint("TOPLEFT", 16, -16)
+    title:SetText("Quests")
+
+    header("Quest givers", -44)
+    setting("Pins", "Quest giver icons on the minimap", "pins", -58)
+    setting("Repeatable", "Repeatable quests on the minimap", "repeatable", -80)
+    setting("Trivial", "Low-level quests on the minimap and paths", "trivial", -102)
+    setting("Paths", "Paths of moving quest givers", "enabled", -124)
+    setting("MinimapPaths", "Paths on the minimap too", "minimap", -146)
+
+    header("Quests started by looted items", -180)
+    checkbox(page, "Drops", "Show them on the world map", -194,
+        function() return ns.char.drops end, ns.SetDropsShown)
+    setting("DropPaths", "Always show their paths (otherwise only on hover)", "dropPaths", -216)
+
+    header("Icons", -250)
+    local function legend(texture, label, column, row)
+        local line = page:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+        line:SetPoint("TOPLEFT", 20 + column * 180, -252 - row * 16)
+        line:SetText("|T" .. texture .. ":14:14|t  " .. label)
+    end
+    for i, kind in ipairs(ns.KINDS) do
+        -- Two columns of five.
+        legend(kind.texture, kind.label, math.floor((i - 1) / 5), (i - 1) % 5 + 1)
+    end
+    legend(ns.TURN_IN, "Turn in (all quests)", 1, 5)
+    legend("Interface\\AddOns\\QuestMap\\textures\\icons\\available_mobdrop", "Starts from a looted item", 0, 6)
+
+    InterfaceOptions_AddCategory(page)
+end
+
 function ns.BuildOptions()
     panel = CreateFrame("Frame", "QuestMapOptions", InterfaceOptionsFramePanelContainer)
     panel.name = "QuestMap"
@@ -114,29 +217,11 @@ function ns.BuildOptions()
     slider("MinimapSize", "Minimap icon size", "minimapSize", 8, 32, -105)
     slider("Width", "Path line width", "width", 1, 10, -150)
 
-    checkbox("Pins", "Quest giver icons on the minimap", "pins", -180)
-    checkbox("Repeatable", "Repeatable quests on the minimap", "repeatable", -204)
-    checkbox("Trivial", "Low-level quests on the minimap and paths", "trivial", -228)
-    checkbox("Paths", "Paths of moving quest givers", "enabled", -252)
-    checkbox("MinimapPaths", "Paths on the minimap too", "minimap", -276)
-
-    local legend = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal")
-    legend:SetPoint("TOPLEFT", 16, -312)
-    legend:SetText("Icons")
-    for i, kind in ipairs(ns.KINDS) do
-        -- Two columns of five.
-        local column, row = math.floor((i - 1) / 5), (i - 1) % 5 + 1
-        local line = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
-        line:SetPoint("TOPLEFT", 20 + column * 180, -314 - row * 16)
-        line:SetText("|T" .. kind.texture .. ":14:14|t  " .. kind.label)
-    end
-
-    local turnIn = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
-    turnIn:SetPoint("TOPLEFT", 200, -394)
-    turnIn:SetText("|T" .. ns.TURN_IN .. ":14:14|t  Turn in (all quests)")
-
     InterfaceOptions_AddCategory(panel)
+    buildQuestPage()
     for _, group in ipairs(ns.GROUPS) do buildServicePage(group) end
+    buildRarePage()
+    buildTreasurePage()
 end
 
 function ns.OpenOptions()

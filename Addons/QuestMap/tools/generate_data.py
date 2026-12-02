@@ -55,15 +55,15 @@ def read_map_areas(path):
     return areas
 
 
-def load_paths(args):
-    """Every looping path of a quest giver spawn: (entry, name, map, spawn x, spawn y, points)."""
+def load_paths(args, wanted=GIVERS):
+    """Every looping path of a quest giver spawn (or of the creatures `wanted` selects): (entry, name, map, spawn x, spawn y, points)."""
     spawns = query(args, f"""
         SELECT s.guid, s.entry, t.name, s.map, s.position_x + 0e0, s.position_y + 0e0,
                IF(s.MovementType = 2, COALESCE(IF(a.guid IS NULL, ta.path_id, a.path_id), 0), 0)
         FROM (SELECT guid, id AS entry, map, position_x, position_y, MovementType FROM creature
               UNION SELECT c.guid, m.entry, c.map, c.position_x, c.position_y, c.MovementType
               FROM creature c JOIN creature_multispawn m ON m.spawnId = c.guid) s
-        JOIN {GIVERS} ON g.id = s.entry
+        JOIN {wanted} ON g.id = s.entry
         JOIN creature_template t ON t.entry = s.entry
         LEFT JOIN creature_addon a ON a.guid = s.guid
         LEFT JOIN creature_template_addon ta ON ta.entry = s.entry

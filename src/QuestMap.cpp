@@ -13,6 +13,19 @@
  *   A:<req>:<map area>       -> AR:<req>:<map area>:<givers>, any number of AD rows, AE:<req>
  *       G,<n>,<x>,<y>,<name>                   a quest giver; x and y in 1/10000 of the map
  *       Q,<n>,<quest>,<level>,<flags>,<title>  one of giver n's quests (QuestFlags)
+ *   I:<req>:<map area>       -> IR:<req>:<map area>:<quests>, any number of ID rows, IE:<req>
+ *       I,<quest>,<level>,<flags>,<title>      a quest started by an item that the player can take;
+ *                                              the addon knows where the item drops
+ *   T:<req>:<map area>       -> TR:<req>:<map area>:<chests>, any number of TD rows, TE:<req>
+ *       N,<entry>,<skill>,<key>,<name>         a kind of treasure chest: Lockpicking it needs
+ *                                              (0 none) and its key item's name ("-" none)
+ *       C,<entry>,<x>,<y>                      a chest of that kind that is up now
+ *   TG:0, unasked: a treasure chest near the player is gone, for one who has sent a T request
+ *   R:<req>:<map area>       -> RR:<req>:<map area>:<count>, any number of RD rows, RE:<req>
+ *       <entry>                                a rare creature that is alive on the map now (or has
+ *                                              not been killed and waits for its grid to load).
+ *                                              Not where it is: the addon knows its spawn points
+ *                                              and paths, and shows them only for these
  *
  * <map area> is a WorldMapArea.dbc id: GetCurrentMapAreaID() - 1 on the client. Dalaran has a
  * map for each floor, asked for as id * 1000 + GetCurrentMapDungeonLevel(). The answers use
@@ -32,14 +45,20 @@
 #include "DBCStores.h"
 #include "DatabaseEnv.h"
 #include "GameEventMgr.h"
+#include "GameObject.h"
+#include "GameTime.h"
 #include "Log.h"
+#include "Map.h"
 #include "MapMgr.h"
+#include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "Player.h"
+#include "PoolMgr.h"
 #include "QuestDef.h"
 #include "ScriptMgr.h"
 #include "StringFormat.h"
 #include "Timer.h"
+#include "Util.h"
 #include "World.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
@@ -48,6 +67,7 @@
 #include <charconv>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -70,6 +90,9 @@ namespace QuestMap
         enum HelloFlags : uint32
         {
             HELLO_GIVERS = 0x1, // A lists a map's quest givers
+            HELLO_ITEMS  = 0x2, // I lists the quests started by items
+            HELLO_TREASURES = 0x4, // T lists the treasure chests that are up on a map
+            HELLO_RARES = 0x8, // R lists the rare creatures that are alive on a map
         };
 
         // The flags field of a Q row.
@@ -88,6 +111,19 @@ namespace QuestMap
 
         // More givers than this on one map are left out (a capital city has about sixty).
         constexpr std::size_t MAX_GIVERS = 200;
+
+        // More chests than this on one map are left out (the busiest zone has far fewer up).
+        constexpr std::size_t MAX_CHESTS = 400;
+
+        // creature_template.rank of the creatures the addon marks with a skull.
+        constexpr uint32 RANK_RARE_ELITE = 2;
+        constexpr uint32 RANK_RARE = 4;
+
+        // A chest object is treasure when its name holds one of these, and its loot holds more
+        // than quest items. Names alone set chests apart from the other objects of their type.
+        constexpr std::array<std::string_view, 8> TREASURE_NAMES = {
+            "chest", "footlocker", "strongbox", "lockbox", "coffer", "trunk", "treasure", "cache",
+        };
 
         // Dalaran's row in WorldMapArea.dbc has no corners: DungeonMap.dbc has those of its
         // floors, the only ones on Northrend's own map. Floor 1 is the city, 2 the Underbelly
@@ -197,6 +233,29 @@ namespace QuestMap
             uint8 ipBefore = 0;
         };
 
+        // One of the places a treasure chest can be.
+        struct Chest
+        {
+            Giver place; // where it is and who can see it
+            ObjectGuid::LowType spawn = 0;
+            uint32 pool = 0; // the spawn pool that picks it; 0 = always meant to be there
+        };
+
+        // One of the places a rare creature can spawn.
+        struct Rare
+        {
+            Giver place; // where it is and who can see it
+            ObjectGuid::LowType spawn = 0;
+            bool pooled = false; // picked by a spawn pool
+        };
+
+        // What it takes to open a kind of treasure chest.
+        struct Treasure
+        {
+            uint32 skill = 0; // Lockpicking; 0 = none opens it
+            uint32 key = 0;   // the item that opens it; 0 = none
+        };
+
         // A zone map (a WorldMapArea row): the zone it draws and its corners in world coordinates.
         struct MapArea
         {
@@ -210,6 +269,8 @@ namespace QuestMap
             float minHeight = std::numeric_limits<float>::lowest();
             float maxHeight = std::numeric_limits<float>::max();
             std::vector<Giver> givers;
+            std::vector<Chest> chests; // every place a treasure chest can be, up or not
+            std::vector<Rare> rares;   // every place a rare creature can spawn, alive or not
         };
 
         struct SessionState
@@ -221,7 +282,13 @@ namespace QuestMap
         Config sConfig;
         std::unordered_map<uint32, MapArea> sAreas; // WorldMapArea id (or floor of one) -> map
         std::unordered_set<uint32> sEventQuests;
+        std::map<uint32, std::vector<uint32>> sItemQuests; // quest -> the items that start it
         std::unordered_map<ObjectGuid::LowType, SessionState> sSessions;
+        std::unordered_map<uint32, Treasure> sTreasures; // gameobject entry -> its lock
+        // Budgets of their own, so that I and T requests don't use up that of A.
+        std::unordered_map<ObjectGuid::LowType, SessionState> sItemSessions;
+        std::unordered_map<ObjectGuid::LowType, SessionState> sChestSessions;
+        std::unordered_map<ObjectGuid::LowType, SessionState> sRareSessions;
 
         // ---- transport -------------------------------------------------------------------------
 
@@ -344,6 +411,59 @@ namespace QuestMap
                     Field* fields = result->Fetch();
                     events[uint32(fields[0].Get<uint64>())].push_back(int16(fields[1].Get<int64>()));
                 } while (result->NextRow());
+        }
+
+        void LoadItemQuests()
+        {
+            sItemQuests.clear();
+            for (auto const& [entry, item] : *sObjectMgr->GetItemTemplateStore())
+                if (item.StartQuest && sObjectMgr->GetQuestTemplate(item.StartQuest))
+                    sItemQuests[item.StartQuest].push_back(entry);
+        }
+
+        // Which chest objects are treasure (TREASURE_NAMES), and their locks. Chests that need a
+        // quest are not, nor are ore veins and herbs, which are chests to the core as well.
+        void LoadTreasures()
+        {
+            sTreasures.clear();
+            std::unordered_set<uint32> loot; // loot ids holding something other than quest items
+            if (QueryResult result = WorldDatabase.Query("SELECT DISTINCT CAST(Entry AS UNSIGNED) "
+                "FROM gameobject_loot_template WHERE QuestRequired = 0"))
+                do
+                {
+                    loot.insert(uint32(result->Fetch()[0].Get<uint64>()));
+                } while (result->NextRow());
+
+            for (auto const& [entry, object] : *sObjectMgr->GetGameObjectTemplates())
+            {
+                if (object.type != GAMEOBJECT_TYPE_CHEST || !object.chest.consumable || object.chest.questId
+                    || !loot.count(object.chest.lootId))
+                    continue;
+
+                std::string name = object.name;
+                std::transform(name.begin(), name.end(), name.begin(), [](char c) { return charToLower(c); });
+                if (std::none_of(TREASURE_NAMES.begin(), TREASURE_NAMES.end(),
+                    [&](std::string_view word) { return name.find(word) != std::string::npos; }))
+                    continue;
+
+                Treasure treasure;
+                bool gathered = false;
+                if (LockEntry const* lock = sLockStore.LookupEntry(object.chest.lockId))
+                    for (uint8 i = 0; i < MAX_LOCK_CASE; ++i)
+                    {
+                        if (lock->Type[i] == LOCK_KEY_ITEM)
+                            treasure.key = lock->Index[i];
+                        else if (lock->Type[i] != LOCK_KEY_SKILL)
+                            continue;
+                        else if (lock->Index[i] == LOCKTYPE_PICKLOCK)
+                            treasure.skill = std::max<uint32>(lock->Skill[i], 1);
+                        else if (lock->Index[i] == LOCKTYPE_HERBALISM || lock->Index[i] == LOCKTYPE_MINING
+                            || lock->Index[i] == LOCKTYPE_FISHING)
+                            gathered = true;
+                    }
+                if (!gathered)
+                    sTreasures.emplace(entry, treasure);
+            }
         }
 
         // Holiday quests join the core's quest relations only while their event runs, so their
@@ -471,6 +591,8 @@ namespace QuestMap
             LoadEventGivers(creatures, "game_event_creature_quest");
             LoadEventGivers(objects, "game_event_gameobject_quest");
             LoadEventQuests();
+            LoadItemQuests();
+            LoadTreasures();
 
             std::unordered_map<uint32, uint32> savedCreatures;
             std::unordered_map<uint32, uint32> savedObjects;
@@ -484,11 +606,14 @@ namespace QuestMap
             WorldDatabaseTransaction trans = WorldDatabase.BeginTransaction();
             uint32 computed = 0;
             uint32 pins = 0;
+            uint32 chests = 0;
+            uint32 rares = 0;
 
-            // entries: the giver entries the spawn can be, with their scripts.
+            // entries: the giver entries the spawn can be, with their scripts. A treasure chest
+            // (chest = its spawn id) is placed the same way, but every one of its spawns is kept.
             auto place = [&](SpawnData const& data, std::vector<std::pair<uint32, uint32>> const& entries, bool object,
                 std::unordered_map<uint32, uint32> const& saved, std::unordered_map<uint32, std::vector<int16>> const& events,
-                char const* table)
+                char const* table, ObjectGuid::LowType chest, bool rare = false)
             {
                 MapEntry const* map = sMapStore.LookupEntry(data.mapid);
                 if (!map || map->Instanceable())
@@ -529,6 +654,31 @@ namespace QuestMap
                         if (!(x >= 0.0f && x <= 1.0f && y >= 0.0f && y <= 1.0f))
                             continue;
 
+                        Giver giver;
+                        giver.entry = entry;
+                        giver.object = object;
+                        giver.map = data.mapid;
+                        giver.zone = zone;
+                        giver.x = uint16(std::lround(x * 10000.0f));
+                        giver.y = uint16(std::lround(y * 10000.0f));
+                        giver.phaseMask = data.phaseMask;
+                        if (event != events.end())
+                            giver.events = event->second;
+                        SetProgressionGate(giver, scriptId);
+                        if (rare)
+                        {
+                            area.rares.push_back({ std::move(giver), data.spawnId,
+                                sPoolMgr->IsPartOfAPool<Creature>(data.spawnId) != 0 });
+                            ++rares;
+                            continue;
+                        }
+                        if (chest)
+                        {
+                            area.chests.push_back({ std::move(giver), chest, sPoolMgr->IsPartOfAPool<GameObject>(chest) });
+                            ++chests;
+                            continue;
+                        }
+
                         uint32 same = 0;
                         bool duplicate = false;
                         for (Giver const& other : area.givers)
@@ -544,18 +694,7 @@ namespace QuestMap
                         if (duplicate || same >= sConfig.maxPinsPerGiver)
                             continue;
 
-                        Giver giver;
-                        giver.entry = entry;
-                        giver.object = object;
-                        giver.map = data.mapid;
-                        giver.zone = zone;
-                        giver.x = uint16(std::lround(x * 10000.0f));
-                        giver.y = uint16(std::lround(y * 10000.0f));
-                        giver.phaseMask = data.phaseMask;
-                        if (event != events.end())
-                            giver.events = event->second;
-                        SetProgressionGate(giver, scriptId);
-                        area.givers.push_back(giver);
+                        area.givers.push_back(std::move(giver));
                         ++pins;
                     }
                 }
@@ -576,25 +715,51 @@ namespace QuestMap
                         entries.emplace_back(entry, data.ScriptId ? data.ScriptId : creature->ScriptID);
                 }
                 if (!entries.empty())
-                    place(data, entries, false, savedCreatures, creatureEvents, "creature");
+                    place(data, entries, false, savedCreatures, creatureEvents, "creature", 0);
+
+                // The rares among them, every place kept. Spawns only a game event brings out
+                // are left out, as the addon's own list leaves them out.
+                entries.clear();
+                for (uint32 entry : { data.id, data.id2, data.id3 })
+                {
+                    CreatureTemplate const* creature = entry ? sObjectMgr->GetCreatureTemplate(entry) : nullptr;
+                    if (!creature || (creature->rank != RANK_RARE_ELITE && creature->rank != RANK_RARE)
+                        || std::any_of(entries.begin(), entries.end(), [&](auto const& e) { return e.first == entry; }))
+                        continue;
+                    entries.emplace_back(entry, data.ScriptId ? data.ScriptId : creature->ScriptID);
+                }
+                if (!entries.empty())
+                {
+                    auto event = creatureEvents.find(data.spawnId);
+                    bool eventOnly = event != creatureEvents.end()
+                        && std::any_of(event->second.begin(), event->second.end(), [](int16 e) { return e > 0; });
+                    if (!eventOnly)
+                        place(data, entries, false, savedCreatures, creatureEvents, "creature", 0, true);
+                }
             }
 
             for (auto const& [spawnId, data] : sObjectMgr->GetAllGOData())
             {
-                if (!objects.count(data.id))
+                bool giver = objects.count(data.id) != 0;
+                // A negative respawn time is a chest only a script brings out.
+                bool chest = data.spawntimesecs >= 0 && sTreasures.count(data.id) != 0;
+                if (!giver && !chest)
                     continue;
                 GameObjectTemplate const* object = sObjectMgr->GetGameObjectTemplate(data.id);
                 if (!object)
                     continue;
                 entries.assign(1, { data.id, data.ScriptId ? data.ScriptId : object->ScriptId });
-                place(data, entries, true, savedObjects, objectEvents, "gameobject");
+                if (giver)
+                    place(data, entries, true, savedObjects, objectEvents, "gameobject", 0);
+                if (chest)
+                    place(data, entries, true, savedObjects, objectEvents, "gameobject", spawnId);
             }
 
             if (trans->GetSize())
                 WorldDatabase.CommitTransaction(trans);
 
-            LOG_INFO("server.loading", ">> mod-quest-map: {} quest giver pins on {} zone maps; worked out {} zones",
-                pins, sAreas.size(), computed);
+            LOG_INFO("server.loading", ">> mod-quest-map: {} quest giver pins, {} treasure chest places and {} rare places on {} zone maps; "
+                "worked out {} zones", pins, chests, rares, sAreas.size(), computed);
         }
 
         // ---- who sees what ---------------------------------------------------------------------
@@ -727,7 +892,7 @@ namespace QuestMap
 
         void HandleHello(Player* player, std::string const& req)
         {
-            Send(player, Acore::StringFormat("HI:{}:{}:{}", req, PROTOCOL_VERSION, uint32(HELLO_GIVERS)));
+            Send(player, Acore::StringFormat("HI:{}:{}:{}", req, PROTOCOL_VERSION, uint32(HELLO_GIVERS | HELLO_ITEMS | HELLO_TREASURES | HELLO_RARES)));
         }
 
         void HandleArea(Player* player, std::string const& req, std::vector<std::string_view> const& args)
@@ -813,6 +978,213 @@ namespace QuestMap
             Send(player, "AE:" + req);
         }
 
+        // The quests started by items that the player can take now and holds no item of. They are
+        // the same on every map; a map the player can't see yet gets none.
+        void HandleItems(Player* player, std::string const& req, std::vector<std::string_view> const& args)
+        {
+            uint32 id = 0;
+            if (args.size() < 3 || !ParseUInt(args[2], id))
+            {
+                SendError(player, req, "bad");
+                return;
+            }
+
+            std::vector<std::string> rows;
+            auto itr = sAreas.find(id);
+            if (itr != sAreas.end())
+            {
+                Viewer viewer;
+                viewer.player = player;
+                viewer.everything = player->IsGameMaster();
+                viewer.progression = ProgressionState(player);
+                Giver place; // stands for the map as a whole
+                place.map = itr->second.map;
+                place.zone = itr->second.zone;
+
+                if (Shows(viewer, place))
+                {
+                    int locale = player->GetSession()->GetSessionDbLocaleIndex();
+                    std::size_t const budget = MAX_PAYLOAD - std::string("ID:" + req).size() - 1;
+                    for (auto const& [questId, items] : sItemQuests)
+                    {
+                        Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
+                        if (!quest || !Offers(player, quest)
+                            || std::any_of(items.begin(), items.end(),
+                                [&](uint32 item) { return player->HasItemCount(item, 1, true); }))
+                            continue;
+                        std::string title = quest->GetTitle();
+                        if (QuestLocale const* titles = sObjectMgr->GetQuestLocale(quest->GetQuestId()))
+                            ObjectMgr::GetLocaleString(titles->Title, locale, title);
+                        rows.push_back(Fit(Acore::StringFormat("I,{},{},{},", quest->GetQuestId(),
+                            player->GetQuestLevel(quest), QuestFlagsFor(player, quest, false)), title, budget));
+                    }
+                }
+            }
+
+            Send(player, Acore::StringFormat("IR:{}:{}:{}", req, id, rows.size()));
+            SendRows(player, "ID:" + req, rows);
+            Send(player, "IE:" + req);
+        }
+
+        // Whether a chest is there to be opened: picked by its spawn pool, and not looted and
+        // waiting to respawn. Holds where no player is near and the object isn't loaded.
+        bool IsUp(Map* map, Chest const& chest, time_t now)
+        {
+            // First, as it rules out most places for the price of one lookup.
+            if (chest.pool && !map->GetPoolData().IsSpawnedObject<GameObject>(chest.spawn))
+                return false;
+
+            auto const& loaded = map->GetGameObjectBySpawnIdStore();
+            auto object = loaded.find(chest.spawn);
+            if (object != loaded.end())
+                return object->second->isSpawned();
+
+            return map->GetGORespawnTime(chest.spawn) <= now;
+        }
+
+        // The treasure chests that are up on a map right now.
+        void HandleTreasures(Player* player, std::string const& req, std::vector<std::string_view> const& args)
+        {
+            uint32 id = 0;
+            if (args.size() < 3 || !ParseUInt(args[2], id))
+            {
+                SendError(player, req, "bad");
+                return;
+            }
+
+            std::vector<std::string> rows;
+            uint32 count = 0;
+            auto itr = sAreas.find(id);
+            if (itr != sAreas.end() && !itr->second.chests.empty())
+            {
+                MapArea const& area = itr->second;
+                // A continent nobody has been to yet is created here, which spawns its pools.
+                if (Map* map = sMapMgr->CreateBaseMap(area.map))
+                {
+                    Viewer viewer;
+                    viewer.player = player;
+                    viewer.everything = player->IsGameMaster();
+                    viewer.progression = ProgressionState(player);
+                    viewer.phaseMask = player->GetZoneId() == area.zone ? player->GetPhaseMask() : PHASEMASK_NORMAL;
+
+                    int locale = player->GetSession()->GetSessionDbLocaleIndex();
+                    std::size_t const budget = MAX_PAYLOAD - std::string("TD:" + req).size() - 1;
+                    time_t const now = GameTime::GetGameTime().count();
+                    std::unordered_set<uint32> named; // kinds of chest already described
+                    for (Chest const& chest : area.chests)
+                    {
+                        if (!IsUp(map, chest, now) || !Shows(viewer, chest.place))
+                            continue;
+
+                        uint32 entry = chest.place.entry;
+                        if (named.insert(entry).second)
+                        {
+                            GameObjectTemplate const* object = sObjectMgr->GetGameObjectTemplate(entry);
+                            if (!object)
+                                continue;
+                            std::string name = object->name;
+                            if (GameObjectLocale const* names = sObjectMgr->GetGameObjectLocale(entry))
+                                ObjectMgr::GetLocaleString(names->Name, locale, name);
+
+                            Treasure const& treasure = sTreasures.at(entry);
+                            std::string key;
+                            if (ItemTemplate const* item = treasure.key ? sObjectMgr->GetItemTemplate(treasure.key) : nullptr)
+                            {
+                                key = item->Name1;
+                                if (ItemLocale const* names = sObjectMgr->GetItemLocale(item->ItemId))
+                                    ObjectMgr::GetLocaleString(names->Name, locale, key);
+                            }
+                            rows.push_back(Fit(Acore::StringFormat("N,{},{},{},", entry, treasure.skill, Escape(key)),
+                                name, budget));
+                        }
+                        rows.push_back(Acore::StringFormat("C,{},{},{}", entry, chest.place.x, chest.place.y));
+                        if (++count >= MAX_CHESTS)
+                            break;
+                    }
+                }
+            }
+
+            Send(player, Acore::StringFormat("TR:{}:{}:{}", req, id, count));
+            SendRows(player, "TD:" + req, rows);
+            Send(player, "TE:" + req);
+        }
+
+        // Whether a rare is there to be fought: picked by its spawn pool, and not killed and
+        // waiting to respawn. Holds where no player is near and the creature isn't loaded.
+        bool IsAlive(Map* map, Rare const& rare, time_t now)
+        {
+            if (rare.pooled && !map->GetPoolData().IsSpawnedObject<Creature>(rare.spawn))
+                return false;
+
+            // A loaded spawn may be a creature_multispawn one that came out as another entry.
+            auto& loaded = map->GetCreatureBySpawnIdStore();
+            auto range = loaded.equal_range(rare.spawn);
+            if (range.first != range.second)
+            {
+                for (auto itr = range.first; itr != range.second; ++itr)
+                    if (itr->second->GetEntry() == rare.place.entry && itr->second->IsAlive())
+                        return true;
+                return false;
+            }
+
+            return map->GetCreatureRespawnTime(rare.spawn) <= now;
+        }
+
+        // The rare creatures that are alive on a map right now, by entry.
+        void HandleRares(Player* player, std::string const& req, std::vector<std::string_view> const& args)
+        {
+            uint32 id = 0;
+            if (args.size() < 3 || !ParseUInt(args[2], id))
+            {
+                SendError(player, req, "bad");
+                return;
+            }
+
+            std::vector<std::string> rows;
+            auto itr = sAreas.find(id);
+            if (itr != sAreas.end() && !itr->second.rares.empty())
+            {
+                MapArea const& area = itr->second;
+                if (Map* map = sMapMgr->CreateBaseMap(area.map))
+                {
+                    Viewer viewer;
+                    viewer.player = player;
+                    viewer.everything = player->IsGameMaster();
+                    viewer.progression = ProgressionState(player);
+                    viewer.phaseMask = player->GetZoneId() == area.zone ? player->GetPhaseMask() : PHASEMASK_NORMAL;
+
+                    time_t const now = GameTime::GetGameTime().count();
+                    std::unordered_set<uint32> alive;
+                    for (Rare const& rare : area.rares)
+                        if (!alive.count(rare.place.entry) && Shows(viewer, rare.place) && IsAlive(map, rare, now))
+                            alive.insert(rare.place.entry);
+                    for (uint32 entry : alive)
+                        rows.push_back(std::to_string(entry));
+                }
+            }
+
+            Send(player, Acore::StringFormat("RR:{}:{}:{}", req, id, rows.size()));
+            SendRows(player, "RD:" + req, rows);
+            Send(player, "RE:" + req);
+        }
+
+        // Tells those near a treasure chest that just went, looted or otherwise, so that their
+        // addon asks again. Only players who have asked for chests, which leaves out bots. Called
+        // for every object's change of loot state, from the maps' own threads: sChestSessions is
+        // only written between map updates.
+        void ChestGone(GameObject* chest)
+        {
+            if (!sConfig.enabled || sChestSessions.empty() || !chest->GetSpawnId() || !sTreasures.count(chest->GetEntry()))
+                return;
+
+            for (auto const& session : sChestSessions)
+            {
+                Player* player = ObjectAccessor::FindPlayerByLowGUID(session.first);
+                if (player && player->IsWithinDistInMap(chest, chest->GetVisibilityRange()))
+                    Send(player, "TG:0");
+            }
+        }
+
         // ---- dispatch --------------------------------------------------------------------------
 
         void LoadConfig()
@@ -875,6 +1247,27 @@ namespace QuestMap
                 else
                     SendError(player, req, "busy");
             }
+            else if (command == "I")
+            {
+                if (TakeToken(sItemSessions[player->GetGUID().GetCounter()]))
+                    HandleItems(player, req, args);
+                else
+                    SendError(player, req, "busy");
+            }
+            else if (command == "T")
+            {
+                if (TakeToken(sChestSessions[player->GetGUID().GetCounter()]))
+                    HandleTreasures(player, req, args);
+                else
+                    SendError(player, req, "busy");
+            }
+            else if (command == "R")
+            {
+                if (TakeToken(sRareSessions[player->GetGUID().GetCounter()]))
+                    HandleRares(player, req, args);
+                else
+                    SendError(player, req, "busy");
+            }
             else
                 SendError(player, req, "unknown");
         }
@@ -912,6 +1305,22 @@ public:
     void OnPlayerLogout(Player* player) override
     {
         sSessions.erase(player->GetGUID().GetCounter());
+        sItemSessions.erase(player->GetGUID().GetCounter());
+        sChestSessions.erase(player->GetGUID().GetCounter());
+        sRareSessions.erase(player->GetGUID().GetCounter());
+    }
+};
+
+class QuestMapGameObjectScript : public AllGameObjectScript
+{
+public:
+    QuestMapGameObjectScript() : AllGameObjectScript("QuestMapGameObjectScript") { }
+
+    // A chest goes to this state once everything in it is taken.
+    void OnGameObjectLootStateChanged(GameObject* go, uint32 state, Unit* /*unit*/) override
+    {
+        if (state == GO_JUST_DEACTIVATED)
+            ChestGone(go);
     }
 };
 
@@ -937,5 +1346,6 @@ public:
 void AddQuestMapScripts()
 {
     new QuestMapPlayerScript();
+    new QuestMapGameObjectScript();
     new QuestMapWorldScript();
 }
