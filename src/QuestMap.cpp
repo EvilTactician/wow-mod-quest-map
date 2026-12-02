@@ -13,19 +13,21 @@
  *   A:<req>:<map area>       -> AR:<req>:<map area>:<givers>, any number of AD rows, AE:<req>
  *       G,<n>,<x>,<y>,<name>                   a quest giver; x and y in 1/10000 of the map
  *       Q,<n>,<quest>,<level>,<flags>,<title>  one of giver n's quests (QuestFlags)
- *   I:<req>:<map area>       -> IR:<req>:<map area>:<quests>, any number of ID rows, IE:<req>
- *       I,<quest>,<level>,<flags>,<title>      a quest started by an item that the player can take;
- *                                              the addon knows where the item drops
+ *   I:<req>:<map area>:<quest>,<quest>,...
+ *                            -> IR:<req>:<map area>:<quests>, any number of ID rows, IE:<req>
+ *       I,<quest>,<level>,<flags>,<title>      one of the asked quests, started by an item, that the
+ *                                              player can take; the addon knows where the item
+ *                                              drops, and asks only about the quests of that map
  *   T:<req>:<map area>       -> TR:<req>:<map area>:<chests>, any number of TD rows, TE:<req>
  *       N,<entry>,<skill>,<key>,<name>         a kind of treasure chest: Lockpicking it needs
  *                                              (0 none) and its key item's name ("-" none)
  *       C,<entry>,<x>,<y>                      a chest of that kind that is up now
  *   TG:0, unasked: a treasure chest near the player is gone, for one who has sent a T request
  *   R:<req>:<map area>       -> RR:<req>:<map area>:<count>, any number of RD rows, RE:<req>
- *       <entry>                                a rare creature that is alive on the map now (or has
- *                                              not been killed and waits for its grid to load).
- *                                              Not where it is: the addon knows its spawn points
- *                                              and paths, and shows them only for these
+ *       <entry>,<x>,<y>                        a rare creature that is alive on the map now (or has
+ *                                              not been killed and waits for its grid to load), at
+ *                                              the spawn point it is up at. The addon knows the
+ *                                              paths from each spawn point
  *
  * <map area> is a WorldMapArea.dbc id: GetCurrentMapAreaID() - 1 on the client. Dalaran has a
  * map for each floor, asked for as id * 1000 + GetCurrentMapDungeonLevel(). The answers use
@@ -81,7 +83,7 @@ namespace QuestMap
         constexpr char const* PREFIX = "QMP";
 
         // Bumped when a message changes shape. The addon ignores the server on a mismatch.
-        constexpr uint32 PROTOCOL_VERSION = 1;
+        constexpr uint32 PROTOCOL_VERSION = 2;
 
         // Leaves room for the prefix and tab inside the client's 255-byte chat message limit.
         constexpr std::size_t MAX_PAYLOAD = 240;
@@ -114,6 +116,9 @@ namespace QuestMap
 
         // More chests than this on one map are left out (the busiest zone has far fewer up).
         constexpr std::size_t MAX_CHESTS = 400;
+
+        // More quests than this in one I request are left out (one message holds about 40).
+        constexpr std::size_t MAX_ITEM_QUESTS = 64;
 
         // creature_template.rank of the creatures the addon marks with a skull.
         constexpr uint32 RANK_RARE_ELITE = 2;
@@ -326,6 +331,24 @@ namespace QuestMap
         void SendError(Player* player, std::string const& req, std::string_view what)
         {
             Send(player, "ERR:" + req + ":" + std::string(what));
+        }
+
+        std::vector<std::string_view> Split(std::string_view text, char sep)
+        {
+            std::vector<std::string_view> parts;
+            std::size_t start = 0;
+            while (true)
+            {
+                std::size_t pos = text.find(sep, start);
+                if (pos == std::string_view::npos)
+                {
+                    parts.push_back(text.substr(start));
+                    break;
+                }
+                parts.push_back(text.substr(start, pos - start));
+                start = pos + 1;
+            }
+            return parts;
         }
 
         bool ParseUInt(std::string_view text, uint32& out)
@@ -612,7 +635,7 @@ namespace QuestMap
             // entries: the giver entries the spawn can be, with their scripts. A treasure chest
             // (chest = its spawn id) is placed the same way, but every one of its spawns is kept.
             auto place = [&](SpawnData const& data, std::vector<std::pair<uint32, uint32>> const& entries, bool object,
-                std::unordered_map<uint32, uint32> const& saved, std::unordered_map<uint32, std::vector<int16>> const& events,
+                std::unordered_map<uint32, uint32>& saved, std::unordered_map<uint32, std::vector<int16>> const& events,
                 char const* table, ObjectGuid::LowType chest, bool rare = false)
             {
                 MapEntry const* map = sMapStore.LookupEntry(data.mapid);
@@ -633,6 +656,9 @@ namespace QuestMap
                         ++World::m_worldLoopCounter;
                     if (sConfig.saveZoneData && zone)
                         trans->Append("UPDATE {} SET zoneId = {}, areaId = {} WHERE guid = {}", table, zone, area, data.spawnId);
+                    // A spawn placed twice (a quest giver that is also a rare or a chest) is worked
+                    // out and saved once.
+                    saved[data.spawnId] = zone;
                 }
 
                 auto areas = byZone.find(zone);
@@ -841,6 +867,17 @@ namespace QuestMap
             return true;
         }
 
+        // Whether the player's progression has opened the map's continent. Checked before a map is
+        // created to answer, so that browsing a locked continent's map doesn't create it.
+        bool MapShown(Viewer const& viewer, MapArea const& area)
+        {
+            Giver place; // stands for the map as a whole
+            place.map = area.map;
+            place.zone = area.zone;
+            place.phaseMask = viewer.phaseMask;
+            return Shows(viewer, place);
+        }
+
         bool IsFriendly(Viewer const& viewer, uint32 factionTemplate)
         {
             if (viewer.everything || !viewer.faction)
@@ -927,7 +964,9 @@ namespace QuestMap
             uint32 count = 0;
             for (Giver const& giver : area.givers)
             {
-                if (count >= MAX_GIVERS || !Shows(viewer, giver))
+                if (count >= MAX_GIVERS)
+                    break;
+                if (!Shows(viewer, giver))
                     continue;
 
                 std::string name;
@@ -978,8 +1017,8 @@ namespace QuestMap
             Send(player, "AE:" + req);
         }
 
-        // The quests started by items that the player can take now and holds no item of. They are
-        // the same on every map; a map the player can't see yet gets none.
+        // Of the quests asked about, those started by an item that the player can take now and holds
+        // no item of. A map the player can't see yet gets none.
         void HandleItems(Player* player, std::string const& req, std::vector<std::string_view> const& args)
         {
             uint32 id = 0;
@@ -991,25 +1030,31 @@ namespace QuestMap
 
             std::vector<std::string> rows;
             auto itr = sAreas.find(id);
-            if (itr != sAreas.end())
+            if (itr != sAreas.end() && args.size() >= 4)
             {
                 Viewer viewer;
                 viewer.player = player;
                 viewer.everything = player->IsGameMaster();
                 viewer.progression = ProgressionState(player);
-                Giver place; // stands for the map as a whole
-                place.map = itr->second.map;
-                place.zone = itr->second.zone;
 
-                if (Shows(viewer, place))
+                if (MapShown(viewer, itr->second))
                 {
                     int locale = player->GetSession()->GetSessionDbLocaleIndex();
                     std::size_t const budget = MAX_PAYLOAD - std::string("ID:" + req).size() - 1;
-                    for (auto const& [questId, items] : sItemQuests)
+                    std::unordered_set<uint32> asked;
+                    for (std::string_view text : Split(args[3], ','))
                     {
+                        uint32 questId = 0;
+                        if (asked.size() >= MAX_ITEM_QUESTS)
+                            break;
+                        if (!ParseUInt(text, questId) || !asked.insert(questId).second)
+                            continue;
+                        auto items = sItemQuests.find(questId);
+                        if (items == sItemQuests.end())
+                            continue;
                         Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
                         if (!quest || !Offers(player, quest)
-                            || std::any_of(items.begin(), items.end(),
+                            || std::any_of(items->second.begin(), items->second.end(),
                                 [&](uint32 item) { return player->HasItemCount(item, 1, true); }))
                             continue;
                         std::string title = quest->GetTitle();
@@ -1058,15 +1103,16 @@ namespace QuestMap
             if (itr != sAreas.end() && !itr->second.chests.empty())
             {
                 MapArea const& area = itr->second;
-                // A continent nobody has been to yet is created here, which spawns its pools.
-                if (Map* map = sMapMgr->CreateBaseMap(area.map))
-                {
-                    Viewer viewer;
-                    viewer.player = player;
-                    viewer.everything = player->IsGameMaster();
-                    viewer.progression = ProgressionState(player);
-                    viewer.phaseMask = player->GetZoneId() == area.zone ? player->GetPhaseMask() : PHASEMASK_NORMAL;
+                Viewer viewer;
+                viewer.player = player;
+                viewer.everything = player->IsGameMaster();
+                viewer.progression = ProgressionState(player);
+                viewer.phaseMask = player->GetZoneId() == area.zone ? player->GetPhaseMask() : PHASEMASK_NORMAL;
 
+                // A continent nobody has been to yet is created here, which spawns its pools.
+                Map* map = MapShown(viewer, area) ? sMapMgr->CreateBaseMap(area.map) : nullptr;
+                if (map)
+                {
                     int locale = player->GetSession()->GetSessionDbLocaleIndex();
                     std::size_t const budget = MAX_PAYLOAD - std::string("TD:" + req).size() - 1;
                     time_t const now = GameTime::GetGameTime().count();
@@ -1077,11 +1123,12 @@ namespace QuestMap
                             continue;
 
                         uint32 entry = chest.place.entry;
-                        if (named.insert(entry).second)
+                        if (!named.count(entry))
                         {
                             GameObjectTemplate const* object = sObjectMgr->GetGameObjectTemplate(entry);
                             if (!object)
                                 continue;
+                            named.insert(entry);
                             std::string name = object->name;
                             if (GameObjectLocale const* names = sObjectMgr->GetGameObjectLocale(entry))
                                 ObjectMgr::GetLocaleString(names->Name, locale, name);
@@ -1130,7 +1177,7 @@ namespace QuestMap
             return map->GetCreatureRespawnTime(rare.spawn) <= now;
         }
 
-        // The rare creatures that are alive on a map right now, by entry.
+        // The rare creatures that are alive on a map right now, at the spawn point each is up at.
         void HandleRares(Player* player, std::string const& req, std::vector<std::string_view> const& args)
         {
             uint32 id = 0;
@@ -1145,21 +1192,25 @@ namespace QuestMap
             if (itr != sAreas.end() && !itr->second.rares.empty())
             {
                 MapArea const& area = itr->second;
-                if (Map* map = sMapMgr->CreateBaseMap(area.map))
-                {
-                    Viewer viewer;
-                    viewer.player = player;
-                    viewer.everything = player->IsGameMaster();
-                    viewer.progression = ProgressionState(player);
-                    viewer.phaseMask = player->GetZoneId() == area.zone ? player->GetPhaseMask() : PHASEMASK_NORMAL;
+                Viewer viewer;
+                viewer.player = player;
+                viewer.everything = player->IsGameMaster();
+                viewer.progression = ProgressionState(player);
+                viewer.phaseMask = player->GetZoneId() == area.zone ? player->GetPhaseMask() : PHASEMASK_NORMAL;
 
+                Map* map = MapShown(viewer, area) ? sMapMgr->CreateBaseMap(area.map) : nullptr;
+                if (map)
+                {
                     time_t const now = GameTime::GetGameTime().count();
-                    std::unordered_set<uint32> alive;
+                    std::unordered_set<std::string> listed;
                     for (Rare const& rare : area.rares)
-                        if (!alive.count(rare.place.entry) && Shows(viewer, rare.place) && IsAlive(map, rare, now))
-                            alive.insert(rare.place.entry);
-                    for (uint32 entry : alive)
-                        rows.push_back(std::to_string(entry));
+                    {
+                        if (!Shows(viewer, rare.place) || !IsAlive(map, rare, now))
+                            continue;
+                        std::string row = Acore::StringFormat("{},{},{}", rare.place.entry, rare.place.x, rare.place.y);
+                        if (listed.insert(row).second)
+                            rows.push_back(std::move(row));
+                    }
                 }
             }
 
@@ -1209,24 +1260,6 @@ namespace QuestMap
                 return false;
             state.tokens -= 1.0f;
             return true;
-        }
-
-        std::vector<std::string_view> Split(std::string_view text, char sep)
-        {
-            std::vector<std::string_view> parts;
-            std::size_t start = 0;
-            while (true)
-            {
-                std::size_t pos = text.find(sep, start);
-                if (pos == std::string_view::npos)
-                {
-                    parts.push_back(text.substr(start));
-                    break;
-                }
-                parts.push_back(text.substr(start, pos - start));
-                start = pos + 1;
-            }
-            return parts;
         }
 
         void Dispatch(Player* player, std::string_view message)

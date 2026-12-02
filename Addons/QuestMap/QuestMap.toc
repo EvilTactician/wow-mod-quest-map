@@ -1,7 +1,7 @@
 ## Interface: 30300
 ## Title: QuestMap
 ## Notes: Quest giver icons on the world map and minimap, the paths of moving givers, quest item drops, rare spawns and treasure chests. Needs mod-quest-map on the server.
-## Version: 2.0
+## Version: 2.0.1
 ## OptionalDeps: DragonUI
 ## SavedVariables: QuestMapDB
 ## SavedVariablesPerCharacter: QuestMapCharDB
