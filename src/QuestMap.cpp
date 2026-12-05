@@ -1563,14 +1563,13 @@ namespace QuestMap
 
                 auto add = [&](uint32 questId, uint32 objective, std::vector<uint32> const& sources)
                 {
-                    if (std::none_of(sources.begin(), sources.end(), [](uint32 entry) { return sMovingEntries.count(entry) != 0; }))
+                    // Every creature that counts for it must move about in a few places: an item a
+                    // rare drops that a common mob all over the zone drops too is the quest area's.
+                    if (!std::all_of(sources.begin(), sources.end(), [](uint32 entry) { return sMovingEntries.count(entry) != 0; }))
                         return;
-                    // Only the creatures that move about: an item a rare drops may drop from a
-                    // common mob all over the zone too, and those are the quest area's.
                     Found best;
                     for (uint32 entry : sources)
-                        if (sMovingEntries.count(entry))
-                            Consider(player, map, viewer, entry, now, best);
+                        Consider(player, map, viewer, entry, now, best);
                     if (!best.target)
                         return;
 

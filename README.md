@@ -209,7 +209,8 @@ addition (HI flag 16); a module without it answers `ERR:<req>:unknown`.
 A creature moves about when one of its spawns walks a waypoint path (`creature.MovementType` 2, a
 `creature_addon` or `creature_template_addon` path, or a SmartAI waypoint action), follows a
 formation leader that does, wanders 15 yards or more, or is picked by a spawn pool; and it is in
-no more than `QuestMap.MovingTargetMaxPlaces` places at once (spawns, with a pool counted once). Credit from
+no more than `QuestMap.MovingTargetMaxPlaces` places at once (spawns, with a pool counted once). An
+objective is covered only when every creature that counts for it is. Credit from
 another creature (`KillCredit1/2`) and items in `creature_loot_template` (not from references)
 count. A spawn's zone that isn't saved is worked out the first time it is asked for.
 
