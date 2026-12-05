@@ -33,7 +33,7 @@ local waiting, waitUntil = nil, 0
 local nextAsk, requests = 0, 0
 local unsupported = false      -- the server's module has no O request
 local version = 0
-local spots = {}               -- area -> its markers, the same table until the targets change
+local spots = {}               -- area (minimap: -area - 1) -> its markers, the same table until they change
 local titles = {}              -- quest id -> title
 local lastSignature
 local follow                   -- { quest, title, static, live, entry, area, x, y }
@@ -151,13 +151,21 @@ local function hookTomTom()
 end
 
 -- The continent and zone TomTom takes for a zone map. Looking them up moves the world map, so
--- not while it is open: the waypoint then waits for the next answer.
+-- not while it is open: the waypoint then waits for the next answer. SetMapByID takes the
+-- WorldMapArea id itself, one less than GetCurrentMapAreaID() gives back; the map it lands on is
+-- checked to be the one asked for.
 local function zoneOf(area)
     local known = zones[area]
     if known then return known[1], known[2] end
     if WorldMapFrame:IsShown() then return end
-    SetMapByID(area + 1)
-    local c, z = GetCurrentMapContinent(), GetCurrentMapZone()
+    local c, z
+    for _, id in ipairs({ area, area + 1 }) do
+        SetMapByID(id)
+        if GetCurrentMapAreaID() - 1 == area then
+            c, z = GetCurrentMapContinent(), GetCurrentMapZone()
+            break
+        end
+    end
     SetMapToCurrentZone()
     if c and c > 0 and z and z > 0 then
         zones[area] = { c, z }
@@ -255,33 +263,51 @@ local function spotEnter(pin)
     describe(GameTooltip, pin.spot.list)
 end
 
+-- Whether RareMap.lua shows a skull for the creature on the area, on the minimap or the world
+-- map: it has the patrol path there, so no star. The waypoint still follows it.
+local function rareShown(area, entry, minimap)
+    if not ns.char.rares or (minimap and not ns.char.rareMinimap) then return false end
+    for _, spawn in ipairs(ns.RareSpawns(area) or {}) do
+        if spawn[1] == entry then return true end
+    end
+    return false
+end
+
 -- The markers on an area: one for each place, listing every quest that wants what is there.
-local function spotsFor(area)
-    local list = spots[area]
+-- The world map's and the minimap's lists differ only in which rares they leave out.
+local function spotsFor(area, minimap)
+    -- What the rares show changes the markers too.
+    local rares = ns.RareVersion() .. tostring(ns.char.rares) .. tostring(ns.char.rareMinimap)
+    if spots.rares ~= rares then
+        wipe(spots)
+        spots.rares = rares
+    end
+    local key = minimap and -area - 1 or area
+    local list = spots[key]
     if list then return list end
     list = {}
     local byPlace = {}
     for _, target in ipairs(targets) do
-        if target.area == area then
-            local key = target.entry .. ":" .. target.x .. ":" .. target.y
-            local spot = byPlace[key]
+        if target.area == area and not rareShown(area, target.entry, minimap) then
+            local place = target.entry .. ":" .. target.x .. ":" .. target.y
+            local spot = byPlace[place]
             if not spot then
                 spot = { x = target.x, y = target.y, list = {}, texture = STAR, crop = 0, scale = SCALE,
                     enter = spotEnter, alpha = target.state == RESPAWN and 0.5 or 1 }
-                byPlace[key] = spot
+                byPlace[place] = spot
                 list[#list + 1] = spot
             end
             spot.list[#spot.list + 1] = target
         end
     end
-    spots[area] = list
+    spots[key] = list
     return list
 end
 
 -- The minimap's markers on an area, or nil. The same table until they change.
 function ns.ObjectiveSpots(area)
     if not ns.db.objectiveMarkers or #targets == 0 then return end
-    local list = spotsFor(area)
+    local list = spotsFor(area, true)
     return #list > 0 and list or nil
 end
 
@@ -351,9 +377,10 @@ local function updateWorld()
     local map = DragonUI and DragonUI.WorldMap
     local scale = map and map.canvasScale or 1
     local d = drawn
-    if area ~= d.area or level ~= d.level or scale ~= d.scale or version ~= d.version
+    local rares = ns.RareVersion() .. tostring(ns.char.rares)
+    if area ~= d.area or level ~= d.level or scale ~= d.scale or version ~= d.version or rares ~= d.rares
         or ns.db.mapSize ~= d.size or ns.db.objectiveMarkers ~= d.shown or WorldMapButton:GetWidth() ~= d.width then
-        d.area, d.level, d.scale, d.version = area, level, scale, version
+        d.area, d.level, d.scale, d.version, d.rares = area, level, scale, version, rares
         d.size, d.shown, d.width = ns.db.mapSize, ns.db.objectiveMarkers, WorldMapButton:GetWidth()
         draw(area, scale)
     end

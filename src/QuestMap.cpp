@@ -241,6 +241,7 @@ namespace QuestMap
             bool enabled = true;
             bool saveZoneData = true;
             uint32 maxPinsPerGiver = 3;
+            uint32 movingTargetMaxPlaces = 3;
             bool hideLockedContinents = true;
             bool progressionEnabled = false; // IndividualProgression.Enable
             uint8 progressionLimit = 0;      // IndividualProgression.ProgressionLimit
@@ -649,7 +650,8 @@ namespace QuestMap
 
         // The creatures quest objectives count, where they spawn, and which of them move about:
         // walk a path (their own, a SmartAI one or their formation leader's), wander far, or are
-        // picked from several spawn points by a pool. Zones not saved yet are worked out when
+        // picked from several spawn points by a pool; and that are in no more than
+        // QuestMap.MovingTargetMaxPlaces places at once. Zones not saved yet are worked out when
         // first asked for, so this adds nothing to a first start.
         void BuildTargets(std::unordered_map<uint32, uint32> const& savedZones,
             std::unordered_map<uint32, std::vector<int16>> const& events)
@@ -727,6 +729,9 @@ namespace QuestMap
 
             std::unordered_set<ObjectGuid::LowType> movingSpawns;
             std::size_t spawns = 0;
+            // The places each creature can be at once: its spawns, a spawn pool counted once.
+            std::unordered_map<uint32, uint32> places;
+            std::unordered_map<uint32, std::unordered_set<uint32>> pools;
             for (auto const& [spawnId, data] : sObjectMgr->GetAllCreatureData())
             {
                 MapEntry const* map = sMapStore.LookupEntry(data.mapid);
@@ -734,7 +739,8 @@ namespace QuestMap
                     continue;
 
                 CreatureAddon const* addon = sObjectMgr->GetCreatureAddon(spawnId);
-                bool pooled = sPoolMgr->IsPartOfAPool<Creature>(spawnId) != 0;
+                uint32 pool = sPoolMgr->IsPartOfAPool<Creature>(spawnId);
+                bool pooled = pool != 0;
                 bool moving = data.movementType == WAYPOINT_MOTION_TYPE || (addon && addon->path_id)
                     || (data.movementType == RANDOM_MOTION_TYPE && data.wander_distance >= MOVING_WANDER)
                     || pooled || smartPaths.count(-int64(spawnId));
@@ -766,6 +772,8 @@ namespace QuestMap
                     target.pooled = pooled;
                     sTargets[entry].push_back(std::move(target));
                     ++spawns;
+                    if (!pooled || pools[entry].insert(pool).second)
+                        ++places[entry];
 
                     CreatureAddon const* templateAddon = sObjectMgr->GetCreatureTemplateAddon(entry);
                     if (moving || (templateAddon && templateAddon->path_id) || smartPaths.count(int64(entry)))
@@ -787,8 +795,18 @@ namespace QuestMap
                             sMovingEntries.insert(entry);
             }
 
-            LOG_INFO("server.loading", ">> mod-quest-map: {} quest target creatures with {} spawns; {} of them move about",
-                sTargets.size(), spawns, sMovingEntries.size());
+            // Only creatures that are in a few places: one of many in a camp or along a road is
+            // covered by the quest's own area on the map.
+            for (auto itr = sMovingEntries.begin(); itr != sMovingEntries.end();)
+            {
+                if (places[*itr] > sConfig.movingTargetMaxPlaces)
+                    itr = sMovingEntries.erase(itr);
+                else
+                    ++itr;
+            }
+
+            LOG_INFO("server.loading", ">> mod-quest-map: {} quest target creatures with {} spawns; {} of them move about "
+                "in up to {} places", sTargets.size(), spawns, sMovingEntries.size(), sConfig.movingTargetMaxPlaces);
         }
 
         void Build()
@@ -1633,6 +1651,7 @@ namespace QuestMap
             sConfig.enabled = sConfigMgr->GetOption<bool>("QuestMap.Enable", true);
             sConfig.saveZoneData = sConfigMgr->GetOption<bool>("QuestMap.SaveZoneData", true);
             sConfig.maxPinsPerGiver = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("QuestMap.MaxPinsPerGiver", 3), 1, 20);
+            sConfig.movingTargetMaxPlaces = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("QuestMap.MovingTargetMaxPlaces", 3), 1, 100);
             sConfig.hideLockedContinents = sConfigMgr->GetOption<bool>("QuestMap.HideLockedContinents", true);
             sConfig.progressionEnabled = sConfigMgr->GetOption<bool>("IndividualProgression.Enable", false, false);
             sConfig.progressionLimit = sConfigMgr->GetOption<uint8>("IndividualProgression.ProgressionLimit", 0, false);

@@ -86,11 +86,14 @@ What it does:
   as treasure: chests, footlockers, strongboxes, lockboxes, coffers, trunks and caches whose loot
   isn't only quest items. Needs the module's `T` request.
 - Quest targets that move: creatures your tracked quests need (to kill, or for an item they drop)
-  that patrol, wander far or have several spawn points. A yellow star marks where the nearest one
-  of each open objective is now, on the world map and the minimap, asked for again every 12
+  that patrol, wander far or have several spawn points, and are in no more than 3 places at once
+  (named patrollers and rares, not a group of mobs along a road, whose quest area already covers
+  them). A yellow star marks where the nearest one of each open objective is now, on the world map and the minimap, asked for again every 12
   seconds and soon after your progress changes. Its tooltip names the creature and the quest, and
   says whether it is there now, at its spawn point (no player is near it, so it waits there), or
-  dead and respawning (a faded star). Instances are left out. Needs the module's `O` request.
+  dead and respawning (a faded star). Where the rare map shows a creature's skull (and its patrol
+  path), it gets no star there; the waypoint still follows it. Instances are left out. Needs the
+  module's `O` request.
 - With TomTom and DragonUI's objective tracker: setting a quest's TomTom waypoint from the tracker
   hands it to QuestMap, which moves it onto the quest's moving target and keeps it there (checked
   every 4 seconds; moved once the target has gone 15 yards), until you arrive, remove it or finish
@@ -163,6 +166,7 @@ keep working.
 | `QuestMap.SaveZoneData` | 1 | Save worked-out spawn zones for later starts. |
 | `QuestMap.MaxPinsPerGiver` | 3 | Pins one giver gets on one zone map at most. |
 | `QuestMap.HideLockedContinents` | 1 | With IP: no givers on continents not open yet. |
+| `QuestMap.MovingTargetMaxPlaces` | 3 | `O` covers creatures in at most this many places at once (a spawn pool counts once). Read at startup. |
 
 ## Protocol
 
@@ -204,7 +208,8 @@ addition (HI flag 16); a module without it answers `ERR:<req>:unknown`.
 
 A creature moves about when one of its spawns walks a waypoint path (`creature.MovementType` 2, a
 `creature_addon` or `creature_template_addon` path, or a SmartAI waypoint action), follows a
-formation leader that does, wanders 15 yards or more, or is picked by a spawn pool. Credit from
+formation leader that does, wanders 15 yards or more, or is picked by a spawn pool; and it is in
+no more than `QuestMap.MovingTargetMaxPlaces` places at once (spawns, with a pool counted once). Credit from
 another creature (`KillCredit1/2`) and items in `creature_loot_template` (not from references)
 count. A spawn's zone that isn't saved is worked out the first time it is asked for.
 
