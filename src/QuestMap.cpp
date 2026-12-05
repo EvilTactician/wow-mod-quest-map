@@ -1565,9 +1565,12 @@ namespace QuestMap
                 {
                     if (std::none_of(sources.begin(), sources.end(), [](uint32 entry) { return sMovingEntries.count(entry) != 0; }))
                         return;
+                    // Only the creatures that move about: an item a rare drops may drop from a
+                    // common mob all over the zone too, and those are the quest area's.
                     Found best;
                     for (uint32 entry : sources)
-                        Consider(player, map, viewer, entry, now, best);
+                        if (sMovingEntries.count(entry))
+                            Consider(player, map, viewer, entry, now, best);
                     if (!best.target)
                         return;
 
